@@ -1,0 +1,25 @@
+name: Fork macOS arm64
+# Builds and validates the osx_arm64 extension, by hand only.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to build; empty builds the branch the run was started from"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: fork-osx_arm64-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/fork-build.yml
+    with:
+      platform: osx_arm64
+      ref: ${{ inputs.ref }}

@@ -1,0 +1,78 @@
+name: Fork build
+# Builds the loadable extension for one platform at one commit of this
+# repository, keeps it as a run artifact, then validates it. Publishes
+# nothing and needs no secrets. Called by the per-platform Fork workflows.
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: "linux_amd64, linux_arm64, osx_arm64 or windows_amd64"
+        required: true
+        type: string
+      ref:
+        description: "Branch, tag or commit to build; empty builds the caller's ref"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  # The DuckDB releases the built ref supports, the commit it resolves to,
+  # and every distribution arch except the requested one.
+  plan:
+    if: github.repository_owner != 'morainedb'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.read.outputs.matrix }}
+      ref: ${{ steps.read.outputs.ref }}
+      exclude: ${{ steps.read.outputs.exclude }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - id: read
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          case "$PLATFORM" in
+            linux_amd64|linux_arm64|osx_arm64|windows_amd64) ;;
+            *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
+          esac
+          all="linux_amd64 linux_arm64 osx_arm64 windows_amd64 windows_amd64_mingw wasm_mvp wasm_eh wasm_threads"
+          exclude=$(for arch in $all; do [ "$arch" = "$PLATFORM" ] || printf '%s;' "$arch"; done)
+          matrix=$(cargo run -q -p xtask -- version-matrix)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "exclude=${exclude%;}" >> "$GITHUB_OUTPUT"
+          echo "Building $PLATFORM at $(git rev-parse HEAD) for $matrix" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.duckdb_version }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        duckdb_version: ${{ fromJson(needs.plan.outputs.matrix) }}
+    # ci_tools_version must match the ref this line pins.
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@71304ce91a20127650bb65335da5b8dadc28a3ea
+    with:
+      extension_name: moraine
+      ci_tools_version: 71304ce91a20127650bb65335da5b8dadc28a3ea
+      duckdb_version: ${{ matrix.duckdb_version }}
+      enable_rust: true
+      override_repository: ${{ github.repository }}
+      override_ref: ${{ needs.plan.outputs.ref }}
+      # Opt-in archs (osx_amd64, musl, windows_arm64) stay off: no opt_in_archs.
+      exclude_archs: ${{ needs.plan.outputs.exclude }}
+      test_config: '{"test_env_variables": {"CCACHE_DIR": "/ccache_dir"}}'
+
+  validate:
+    needs: [plan, build]
+    uses: ./.github/workflows/fork-validate.yml
+    with:
+      platform: ${{ inputs.platform }}
+      duckdb_versions: ${{ needs.plan.outputs.matrix }}
+      ref: ${{ needs.plan.outputs.ref }}

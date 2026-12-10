@@ -37,6 +37,14 @@ class ExpiryUnderWriterContractTest {
         return v == null || v.isBlank() ? fallback : Long.parseLong(v.trim());
     }
 
+    /** 官方 DuckLake 扩展加 DuckDB 文件 catalog，不加载 moraine：用来判断问题属于谁。 */
+    private static Connection stockOpen() throws java.sql.SQLException {
+        Connection c = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+        Lake.exec(c, "INSTALL ducklake");
+        Lake.exec(c, "LOAD ducklake");
+        return c;
+    }
+
     private static void copyTree(Path from, Path to) throws IOException {
         Files.createDirectories(to);
         try (Stream<Path> walk = Files.walk(from)) {
@@ -63,7 +71,8 @@ class ExpiryUnderWriterContractTest {
         String prebuilt = System.getenv("EXPIRY_BACKLOG_DIR");
         String save = System.getenv("EXPIRY_BACKLOG_SAVE");
 
-        try (Connection setup = Lake.open()) {
+        boolean stock = env("EXPIRY_STOCK", 0) == 1;
+        try (Connection setup = stock ? stockOpen() : Lake.open()) {
             Lake.exec(setup, "SET threads=" + env("EXPIRY_THREADS", 1));
             long built = System.nanoTime();
             if (prebuilt != null && !prebuilt.isBlank()) {
@@ -74,7 +83,12 @@ class ExpiryUnderWriterContractTest {
                 Lake.exec(setup, "ATTACH 'ducklake:moraine:" + Lake.literal(dir.resolve("catalog").toString())
                         + "' AS \"lake\" (DATA_PATH '" + Lake.literal(dataPath) + "')");
             } else {
-                Lake.attach(setup, dir, "lake", List.of());
+                if (stock) {
+                    Lake.exec(setup, "ATTACH 'ducklake:" + Lake.literal(dir.resolve("meta.ducklake").toString())
+                            + "' AS lake (DATA_PATH '" + Lake.literal(dir.resolve("data").toString()) + "/')");
+                } else {
+                    Lake.attach(setup, dir, "lake", List.of());
+                }
                 Lake.exec(setup, "CREATE TABLE lake.t(a BIGINT, b BIGINT, c BIGINT, d BIGINT)");
             }
             try (java.sql.Statement statement = setup.createStatement()) {

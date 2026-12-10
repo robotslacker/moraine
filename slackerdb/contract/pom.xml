@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SlackerDB 对 moraine 的契约测试（fork 专用，不提交上游）。
+  用 SlackerDB 同版本的 DuckDB JDBC 加载本仓库构建的扩展，验证 SlackerDB 依赖的每一项行为。
+  运行方式见 ../README.md。
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>org.slackerdb</groupId>
+    <artifactId>moraine-contract</artifactId>
+    <version>0.1.0</version>
+    <packaging>jar</packaging>
+
+    <properties>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- 必须与 SlackerDB 的 duckdb_jdbc 版本一致；check.sh 会从 SlackerDB 的 pom 读取并覆盖 -->
+        <duckdb.jdbc.version>2.0.1.0</duckdb.jdbc.version>
+        <!-- 本仓库根目录：默认扩展路径与 SlackerDB 源码位置都相对它 -->
+        <moraine.root>${project.basedir}/../..</moraine.root>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.junit</groupId>
+                <artifactId>junit-bom</artifactId>
+                <version>6.0.3</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.duckdb</groupId>
+            <artifactId>duckdb_jdbc</artifactId>
+            <version>${duckdb.jdbc.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.5</version>
+                <configuration>
+                    <!-- 每个测试类一个 JVM：栈溢出之类的进程崩溃只让该类失败，不吞掉其余结果 -->
+                    <forkCount>1</forkCount>
+                    <reuseForks>false</reuseForks>
+                    <systemPropertyVariables>
+                        <moraine.root>${moraine.root}</moraine.root>
+                        <duckdb.jdbc.version>${duckdb.jdbc.version}</duckdb.jdbc.version>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

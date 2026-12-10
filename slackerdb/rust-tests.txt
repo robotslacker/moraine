@@ -11,8 +11,10 @@ moraine store::cache_identity::tests::the_unrooted_local_store_keeps_its_resolve
 moraine ffi_support::metadata_cursor::schema_versions::tests::a_bootstrapped_store_records_complete_schema_versions #581 提交延迟不随快照增长
 moraine ffi_support::metadata_cursor::schema_versions::tests::a_complete_store_reads_stored_rows_and_floors_without_snapshot_rows #581 提交延迟不随快照增长
 moraine:attach_auth opening_stops_when_s3_refuses_a_list #560 后续：S3 对 LIST 返回 401/403 时立即报错（真实 S3 客户端）
-moraine transaction::commit::head_preserving::tests::an_expiry_keeps_its_plan_while_a_writer_keeps_committing #595 持续写入下快照过期能落地（#594）
+moraine transaction::commit::snapshot_preserving::tests::an_expiry_keeps_its_plan_while_a_writer_keeps_committing #595 持续写入下快照过期能落地（#594）
 moraine transaction::expiry::planner::tests::changed_values_and_schema_changes_refuse_reuse #595 安全检查：并发提交改过计划写的键时重新规划
-moraine transaction::commit::head_preserving::tests::a_grouped_commit_cannot_hide_intervening_maintenance #595 安全检查：中间夹着其他维护提交时重新规划
+moraine transaction::commit::snapshot_preserving::tests::a_grouped_commit_cannot_hide_intervening_maintenance #595 安全检查：中间夹着其他维护提交时重新规划
 moraine transaction::commit::tests::an_open_writes_out_what_it_replayed_so_the_next_open_does_not_replay_it_again #596 新主挂载后把回放的内存表写成 L0，回放量不随换主增长
 moraine transaction::commit::group::tests::a_request_declines_against_an_earlier_member_of_its_batch #615 请求与同批较早成员冲突时拒绝，而不是一起提交
+moraine transaction::commit::snapshot_preserving::tests::a_writer_cannot_overtake_a_snapshot_preserving_commit #609 快照保持型提交（过期）持有 head 时写入者不能抢先
+moraine commit_log::tests::a_handles_own_rows_land_as_snapshot_preserving_slots #609 句柄自己的行也走同一条快照保持型提交路径

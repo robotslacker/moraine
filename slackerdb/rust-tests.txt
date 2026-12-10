@@ -1,0 +1,18 @@
+# SlackerDB 依赖的 moraine 修复对应的 Rust 回归测试（fork 专用，不提交上游）。
+# 每行：<crate> <测试全名> <对应的 issue / PR>；集成测试写 <crate>:<tests 下的文件名>。check.sh 逐条用 --exact 运行，必须恰好「1 passed」。
+# 同步上游后某条变成「0 passed」，说明测试被改名、移动或删除：先确认上游合并的版本里修复仍在，
+# 再把这里改成上游的测试名，不要直接删掉。
+moraine-duckdb runtime::tests::large_futures_complete_on_worker_sized_stacks #579/#583 显式 COMMIT 与 ATTACH 不栈溢出
+moraine-duckdb commit_request::tests::a_submit_cancelled_after_it_began_reports_an_unknown_outcome #558 取消已发出的提交报 unknown outcome
+moraine-duckdb abi::tests::a_bare_s3_endpoint_takes_its_scheme_from_use_ssl #559 不带协议的 S3 endpoint
+moraine:attach_auth opening_stops_on_real_list_auth_errors #560 凭据被拒立即报错
+moraine:attach_auth opening_stops_on_a_write_refused_after_successful_reads #560 写权限被拒立即报错
+moraine store::cache_identity::tests::the_unrooted_local_store_keeps_its_resolved_identity #557 Windows 本地 DATA_PATH
+moraine ffi_support::metadata_cursor::schema_versions::tests::a_bootstrapped_store_records_complete_schema_versions #581 提交延迟不随快照增长
+moraine ffi_support::metadata_cursor::schema_versions::tests::a_complete_store_reads_stored_rows_and_floors_without_snapshot_rows #581 提交延迟不随快照增长
+moraine:attach_auth opening_stops_when_s3_refuses_a_list #560 后续：S3 对 LIST 返回 401/403 时立即报错（真实 S3 客户端）
+moraine transaction::commit::head_preserving::tests::an_expiry_keeps_its_plan_while_a_writer_keeps_committing #595 持续写入下快照过期能落地（#594）
+moraine transaction::expiry::planner::tests::changed_values_and_schema_changes_refuse_reuse #595 安全检查：并发提交改过计划写的键时重新规划
+moraine transaction::commit::head_preserving::tests::a_grouped_commit_cannot_hide_intervening_maintenance #595 安全检查：中间夹着其他维护提交时重新规划
+moraine transaction::commit::tests::an_open_writes_out_what_it_replayed_so_the_next_open_does_not_replay_it_again #596 新主挂载后把回放的内存表写成 L0，回放量不随换主增长
+moraine transaction::commit::group::tests::a_request_declines_against_an_earlier_member_of_its_batch #615 请求与同批较早成员冲突时拒绝，而不是一起提交

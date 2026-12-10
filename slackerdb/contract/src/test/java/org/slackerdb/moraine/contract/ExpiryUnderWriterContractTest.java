@@ -39,9 +39,17 @@ class ExpiryUnderWriterContractTest {
 
     /** 官方 DuckLake 扩展加 DuckDB 文件 catalog，不加载 moraine：用来判断问题属于谁。 */
     private static Connection stockOpen() throws java.sql.SQLException {
-        Connection c = java.sql.DriverManager.getConnection("jdbc:duckdb:");
-        Lake.exec(c, "INSTALL ducklake");
-        Lake.exec(c, "LOAD ducklake");
+        // EXPIRY_STOCK_EXT 指向自己编的 DuckLake 扩展（例如 main 分支），否则用扩展仓库里发布的
+        String ext = System.getenv("EXPIRY_STOCK_EXT");
+        java.util.Properties props = new java.util.Properties();
+        props.setProperty("allow_unsigned_extensions", "true");
+        Connection c = java.sql.DriverManager.getConnection("jdbc:duckdb:", props);
+        if (ext != null && !ext.isBlank()) {
+            Lake.exec(c, "LOAD '" + Lake.literal(ext) + "'");
+        } else {
+            Lake.exec(c, "INSTALL ducklake");
+            Lake.exec(c, "LOAD ducklake");
+        }
         return c;
     }
 

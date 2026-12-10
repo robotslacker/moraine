@@ -101,11 +101,21 @@ class ExpiryUnderWriterContractTest {
             AtomicLong committed = new AtomicLong();
             AtomicReference<Throwable> writerFailure = new AtomicReference<>();
             Thread writer = new Thread(() -> {
-                try (java.sql.Statement statement = writerConnection.createStatement()) {
+                try (java.sql.Statement statement = writerConnection.createStatement();
+                     java.sql.PreparedStatement prepared = writerConnection.prepareStatement(
+                             "INSERT INTO lake.t VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)")) {
+                    boolean usePrepared = env("EXPIRY_PREPARED", 0) == 1;
                     long n = 0;
                     while (!stop.get()) {
-                        statement.execute("INSERT INTO lake.t VALUES (" + n + ", 1, 2, 3), (" + n + ", 4, 5, 6), ("
-                                + n + ", 7, 8, 9), (" + n + ", 10, 11, 12)");
+                        if (usePrepared) {
+                            for (int k = 1; k <= 16; k++) {
+                                prepared.setLong(k, n);
+                            }
+                            prepared.executeUpdate();
+                        } else {
+                            statement.execute("INSERT INTO lake.t VALUES (" + n + ", 1, 2, 3), (" + n + ", 4, 5, 6), ("
+                                    + n + ", 7, 8, 9), (" + n + ", 10, 11, 12)");
+                        }
                         committed.incrementAndGet();
                         n++;
                         if (sleepMs > 0) {
@@ -127,7 +137,9 @@ class ExpiryUnderWriterContractTest {
             long started = System.nanoTime();
             Throwable expiryFailure = null;
             try {
-                Lake.exec(expiryConnection, "CALL ducklake_expire_snapshots('lake', older_than => now())");
+                String action = System.getenv("EXPIRY_ACTION");
+                Lake.exec(expiryConnection, action != null && !action.isBlank() ? action
+                        : "CALL ducklake_expire_snapshots('lake', older_than => now())");
             } catch (Throwable t) {
                 expiryFailure = t;
             }

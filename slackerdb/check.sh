@@ -105,6 +105,9 @@ if [ -z "${CONTRACT_S3_ENDPOINT:-}" ]; then
         echo "warn: 没有 S3，S3 契约将被跳过。Mac/Linux 先运行一次 cargo xtask s3 下载 RustFS；Windows 设 CONTRACT_S3_* 指向 SILO"
     fi
 fi
+# 过期契约默认带 100 个积压快照并用预编译 INSERT 的写入者：覆盖预编译计划在过期重载 schema 后崩溃（moraine #627）。
+# 要跑 6 万快照的 #609 场景，自行导出 EXPIRY_BACKLOG。
+export EXPIRY_BACKLOG="${EXPIRY_BACKLOG:-100}" EXPIRY_PREPARED="${EXPIRY_PREPARED:-1}"
 (cd slackerdb/contract && mvn -q test -Dduckdb.jdbc.version="${JDBC_VERSION}") >/tmp/moraine-contract.log 2>&1
 MVN_RC=$?
 [ -n "${RUSTFS_PID}" ] && kill "${RUSTFS_PID}" 2>/dev/null

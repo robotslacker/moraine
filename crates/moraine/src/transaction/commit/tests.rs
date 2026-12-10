@@ -392,6 +392,7 @@ fn register_then_expire_in_one_commit_stages_no_orphaned_file_column_stats() {
                 record_count: 10,
                 file_size_bytes: 100,
                 footer_size: 4,
+                embedded_row_ids: None,
                 encryption_key: None,
                 partition_values: vec![],
                 column_stats: vec![FileColumnStats {
@@ -569,6 +570,7 @@ async fn verb_ddl_records_schema_changed_table_ids() {
                     record_count: 1,
                     file_size_bytes: 10,
                     footer_size: 4,
+                    embedded_row_ids: None,
                     encryption_key: None,
                     partition_values: vec![],
                     column_stats: vec![],
@@ -591,6 +593,70 @@ async fn verb_ddl_records_schema_changed_table_ids() {
         .unwrap()
         .unwrap();
     assert_eq!(data_only.schema_changed_table_ids, Vec::<u64>::new());
+    tx.rollback();
+    catalog.close().await.unwrap();
+}
+
+/// A sort change advances the snapshot's schema version, as DuckLake's
+/// does, and records no shape-changed table id.
+#[tokio::test]
+async fn a_sort_change_advances_the_schema_version_without_a_table_id() {
+    use crate::catalog::{Catalog, CatalogOptions, ColumnDef, SortKeyDef};
+
+    let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
+        .await
+        .unwrap();
+
+    let created = std::cell::Cell::new(None);
+    catalog
+        .commit_materialized(|tx| {
+            let schema = tx.create_schema("s")?;
+            let table = tx.create_table(
+                schema,
+                "t",
+                &[ColumnDef {
+                    name: "a".into(),
+                    column_type: "BIGINT".into(),
+                    nulls_allowed: true,
+                    default_value: None,
+                    children: Vec::new(),
+                    ..Default::default()
+                }],
+            )?;
+            created.set(Some(table));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let table = created.get().unwrap();
+
+    catalog
+        .commit_materialized(|tx| {
+            tx.set_sorting(
+                table,
+                &[SortKeyDef {
+                    expression: "a".into(),
+                    dialect: "duckdb".into(),
+                    sort_direction: "ASC".into(),
+                    null_order: "NULLS_LAST".into(),
+                }],
+            )
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+
+    let tx = catalog.begin_write_tx().unwrap();
+    let created = read::read_snapshot(ReadHandle::Tx(&tx), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let sorted = read::read_snapshot(ReadHandle::Tx(&tx), 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sorted.schema_version, created.schema_version + 1);
+    assert_eq!(sorted.schema_changed_table_ids, Vec::<u64>::new());
     tx.rollback();
     catalog.close().await.unwrap();
 }
@@ -915,6 +981,7 @@ async fn register_three_row_file(
                     record_count: 3,
                     file_size_bytes: 30,
                     footer_size: 4,
+                    embedded_row_ids: None,
                     encryption_key: None,
                     partition_values: vec![],
                     column_stats: vec![],
@@ -1853,6 +1920,7 @@ fn bulk_file(path: &str, count: u64) -> crate::catalog::DataFile {
         record_count: count,
         file_size_bytes: count * 10,
         footer_size: 4,
+        embedded_row_ids: None,
         encryption_key: None,
         partition_values: vec![],
         column_stats: vec![],
@@ -2116,6 +2184,7 @@ async fn catalog_with_indexed_data_file() -> (
                     record_count: 2,
                     file_size_bytes: 20,
                     footer_size: 4,
+                    embedded_row_ids: None,
                     encryption_key: None,
                     partition_values: vec![],
                     column_stats: vec![],
@@ -2228,6 +2297,7 @@ async fn unique_index_rejects_a_duplicate_value_across_commits() {
             record_count: 1,
             file_size_bytes: 10,
             footer_size: 4,
+            embedded_row_ids: None,
             encryption_key: None,
             partition_values: vec![],
             column_stats: vec![],
@@ -2332,6 +2402,7 @@ async fn scoped_read_covers_a_registration_end_to_end() {
                     record_count: 3,
                     file_size_bytes: file_size,
                     footer_size,
+                    embedded_row_ids: None,
                     encryption_key: None,
                     partition_values: vec![],
                     column_stats: vec![],
@@ -2661,6 +2732,7 @@ async fn a_writer_duplicating_a_value_mid_build_poisons_the_index() {
                     record_count: 1,
                     file_size_bytes: 10,
                     footer_size: 4,
+                    embedded_row_ids: None,
                     encryption_key: None,
                     partition_values: vec![],
                     column_stats: vec![],
@@ -2705,6 +2777,7 @@ async fn a_writer_duplicating_a_value_on_a_ready_index_still_fails() {
                     record_count: 1,
                     file_size_bytes: 10,
                     footer_size: 4,
+                    embedded_row_ids: None,
                     encryption_key: None,
                     partition_values: vec![],
                     column_stats: vec![],
@@ -3487,6 +3560,7 @@ async fn maintain_does_not_conflict_with_a_live_writer() {
                         record_count: 1,
                         file_size_bytes: 10,
                         footer_size: 4,
+                        embedded_row_ids: None,
                         encryption_key: None,
                         partition_values: vec![],
                         column_stats: vec![],
@@ -3625,6 +3699,7 @@ async fn caller_owned_snapshot_matches_a_fresh_scan() {
                     record_count: 3,
                     file_size_bytes: 100,
                     footer_size: 8,
+                    embedded_row_ids: None,
                     encryption_key: None,
                     partition_values: vec![],
                     column_stats: vec![],

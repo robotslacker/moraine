@@ -438,6 +438,12 @@ embedded row ids (flush outputs, update rewrites, compaction outputs that
 preserved ids), it is derived by reading the file's row-id column. A published
 summary makes that derivation happen once per deployment.
 
+Which kind a file is comes from its catalog record: the writer states
+`embedded_row_ids` when it registers the file, since it knows the columns it
+wrote. A record without the field, from an older writer, is settled by one
+footer read, cached per process. Nothing is published for a dense file, and
+with the record stating so, a backfill over a dense lake reads no data file.
+
 **Placement.** The sidecar is the data file's path with `.rowsum` appended,
 under the same prefix and credentials. It is never named `.parquet`, because
 DuckLake's orphan cleanup deletes any `.parquet` object its catalog does not
@@ -470,8 +476,12 @@ misses, refusals, and publications.
 the extension's background worker in
 `crates/moraine-duckdb/src/runtime/background.rs`.
 
-1. A backfill over the whole catalog at attach, which costs one 4 KiB header
-   read per file already published.
+1. A backfill over the whole catalog, queued at attach, which costs one 4 KiB
+   header read per file already published. It runs only while the catalog
+   has no open transaction: a pass starts once the catalog has been quiet
+   for a second, and pauses at its next step when a transaction opens, so it
+   never shares a statement's window. The extension counts a transaction as
+   open from `moraine_snapshot_scoped` to `moraine_snapshot_free`.
 2. A pass over the files a commit registered, queued from
    `CommitReport::registered_files` after the commit returns.
 

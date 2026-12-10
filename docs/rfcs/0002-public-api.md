@@ -216,6 +216,12 @@ Column and name mappings, snapshot expiry, and file cleanup have no verb.
 `register_data_file` leaves `mapping_id` unset, and the `expire_*` verbs write
 no scheduled deletion.
 
+`DataFile::embedded_row_ids` states whether the file carries the reserved
+embedded row-id column, as its writer knows from the columns it wrote; `None`
+when the writer does not. Every registering verb records it on the file, and
+`DataFileInfo::embedded_row_ids` serves it back. A reader trusts a recorded
+value and settles an absent one by reading the footer.
+
 ## Catalog-level operations
 
 These operations mint no snapshot through the closure path, or need the writer
@@ -289,3 +295,10 @@ full queues; explicit summary backfill remains the recovery mechanism.
 lanes until cancelled. Hosts own spawning, cancellation, and joining; the
 catalog must outlive that task. Dropping the queue releases pending inputs.
 No runtime is created by the core and no on-disk format changes.
+
+`BackgroundWork::yielding_to(foreground)` makes the backfill lane yield to
+the transactions a `Foreground` counts: the host holds a `ForegroundGuard`
+from `Foreground::enter()` for each open transaction. A backfill pass starts
+only once no transaction has been open for a second, and pauses at its next
+step when one opens, resuming the same way without a retry. The warming and
+publication lanes are not held back.

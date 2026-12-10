@@ -29,7 +29,7 @@ SlackerDB 的集群模式依赖 moraine 的一组具体行为。以下两类变�
 | `WriteSafetyContractTest` | 第二个写者 fence 第一个，旧写者报含 `writer fenced` 的错误且写入不生效（SlackerDB 映射为 `25006` 并降级）；确认丢失的提交报含 `commit outcome unknown` 的错误且已生效（映射为 `40003`）；`threads=4` 下 200 次显式 `COMMIT` 不栈溢出 |
 | `MaintenanceContractTest` | SlackerDB 内置的默认维护选项被接受（设了 `SLACKERDB_DIR` 时直接读 SlackerDB 源码里的那组）；`routine` 维护按时执行、过期快照、数据不丢，进度存在湖里，新进程能读到 |
 | `S3ContractTest` | 与 SlackerDB `ClusterConfig` 相同写法的 S3 secret（不带协议的 ENDPOINT）能挂载 `s3://` 湖；被拒的凭据 30 秒内报错而不是一直挂起 |
-| `ExpiryUnderWriterContractTest` | 大量积压的快照要能在持续写入下过期（moraine #609）。默认跳过，因为建 6 万快照约 12 分钟；设 `EXPIRY_BACKLOG=60000` 运行，`EXPIRY_BACKLOG_SAVE=<目录>` 保存积压，`EXPIRY_BACKLOG_DIR=<目录>` 复用，`EXPIRY_BACKLOG=0` 表示不追加 |
+| `ExpiryUnderWriterContractTest` | 大量积压的快照要能在持续写入下过期（moraine #609）。单独运行时默认跳过，因为建 6 万快照约 12 分钟；`check.sh` 会以 `EXPIRY_BACKLOG=100 EXPIRY_PREPARED=1`（预编译 INSERT 的写入者，覆盖 moraine #627 的崩溃）运行它；设 `EXPIRY_BACKLOG=60000` 跑完整场景，`EXPIRY_BACKLOG_SAVE=<目录>` 保存积压，`EXPIRY_BACKLOG_DIR=<目录>` 复用，`EXPIRY_BACKLOG=0` 表示不追加 |
 
 ## 运行
 

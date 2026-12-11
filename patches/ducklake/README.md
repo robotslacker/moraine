@@ -36,6 +36,24 @@ revision. The build and wire-contract tests validate the resulting pair.
    a reader never opens a dense file's footer to learn its ids follow from
    `row_id_start`.
 
+5. `0016-fix-rebind-prepared-statements-after-schema-reload.patch` gives each
+   loaded schema cache entry its own catalog version and has a transaction keep
+   the entry it first pinned for a schema version. A prepared plan holds
+   pointers into the entries of the schema it was bound to; when a commit
+   evicted that schema and a lookup loaded the same version again, DuckDB kept
+   the plan because the version was unchanged, and it ran on freed entries.
+   Reloading now changes the catalog version, so the plan is bound again.
+
+6. `0017-perf-read-rest-scan-files-before-inlined-rows.patch` has a scan of a
+   REST catalog read the table's files before it asks whether the table has
+   inlined rows. The scan response carries the inlined rows, so the question is
+   answered from it. Asked first, it cost a request of its own in every
+   transaction, which the server answered with the table's complete file list.
+   The client now asks for the inlined rows of whole columns: a scan finds them
+   by column name, and with only the struct fields of another scan it missed the
+   inlined rows. Upstream: duckdb/ducklake#2028 and #2029; the patch can be
+   dropped once a DuckLake release has the fix.
+
 The series is applied in one `git apply` invocation rather than one per file.
 
 The series is pinned to the explicit DuckLake revision paired with each

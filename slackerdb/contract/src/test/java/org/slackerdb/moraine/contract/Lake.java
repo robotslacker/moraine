@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * 契约测试的公共部分：按 SlackerDB 的方式打开 DuckDB、加载扩展、挂载 moraine 湖。
@@ -99,13 +100,20 @@ final class Lake {
      * SlackerDB 内置的默认维护选项（{@code MoraineLakeOptions.DEFAULT_MAINTENANCE}）。
      *
      * <p>设了 {@code SLACKERDB_DIR} 且能找到该源文件时，直接从 SlackerDB 源码读取，保证与 SlackerDB 一致；
-     * 否则用下面的副本（与 SlackerDB {@code poc/cluster} 的 {@code 015ed022} 一致）。</p>
+     * 否则用下面的副本（与 SlackerDB {@code poc-restapi} 的 {@code 4d8b7758} 一致）。
+     * 源文件在 {@code poc-restapi} 上位于 {@code dbmoraine} 模块，旧分支在 {@code dbserver}，两处都找。</p>
      */
     static Map<String, String> slackerdbDefaultMaintenance() throws IOException {
         String dir = System.getenv("SLACKERDB_DIR");
         if (dir != null && !dir.isBlank()) {
-            Path src = Path.of(dir, "dbserver/src/main/java/org/slackerdb/dbserver/server/MoraineLakeOptions.java");
-            if (Files.isRegularFile(src)) {
+            Path src = Stream.of(
+                            "dbmoraine/src/main/java/org/slackerdb/dbmoraine/MoraineLakeOptions.java",
+                            "dbserver/src/main/java/org/slackerdb/dbserver/server/MoraineLakeOptions.java")
+                    .map(relative -> Path.of(dir, relative))
+                    .filter(Files::isRegularFile)
+                    .findFirst()
+                    .orElse(null);
+            if (src != null) {
                 Map<String, String> m = new LinkedHashMap<>();
                 Matcher matcher = Pattern.compile("m\\.put\\(\"([A-Z0-9_]+)\",\\s*\"(.*)\"\\);")
                         .matcher(Files.readString(src));

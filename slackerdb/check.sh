@@ -4,7 +4,7 @@
 # 何时运行：fork 同步上游之后；DuckDB 或 extension-ci-tools 子模块更新之后；给 SlackerDB 发布新扩展之前。
 #
 # 环境变量（都可选）：
-#   SLACKERDB_DIR   SlackerDB 仓库（poc/cluster 或含集群代码的分支）；默认 <本仓库>/../slackerdb
+#   SLACKERDB_DIR   SlackerDB 仓库（poc-restapi 分支）；默认 <本仓库>/../slackerdb
 #   SKIP_BUILD=1    不重新编译扩展（Windows 上按 WINDOWS-BUILD.md 编好后用）
 #   FULL=1          另跑上游自己的 cargo xtask e2e（约 15 分钟）
 #   CONTRACT_S3_ENDPOINT / CONTRACT_S3_BUCKET / AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY

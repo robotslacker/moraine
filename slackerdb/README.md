@@ -47,7 +47,7 @@ export AWS_ACCESS_KEY_ID=<SILO 用户> AWS_SECRET_ACCESS_KEY=<SILO 密码>
 SKIP_BUILD=1 SLACKERDB_DIR=C:/src/slackerdb slackerdb/check.sh
 ```
 
-需要 JDK 21 与 Maven 3.9；SlackerDB 仓库要切到含集群代码的分支（`poc/cluster`），否则维护选项用本目录里的副本。
+需要 JDK 21 与 Maven 3.9；SlackerDB 仓库要切到 `poc-restapi` 分支，否则维护选项用本目录里的副本。
 
 ## 同步上游的流程
 

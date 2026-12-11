@@ -1,7 +1,7 @@
 # SlackerDB 回归检查（fork 专用）
 
-本目录只存在于 fork [robotslacker/moraine](https://github.com/robotslacker/moraine) 的 `poc-slackerdb` 分支，**不提交上游**。
-fork 的 `main` 是上游加 fork 专用的 CI workflow，只靠 Sync fork 更新。给上游的 PR 一律从 `upstream/main` 拉分支，不要从 `poc-slackerdb` 拉，这样本目录不会混进去。
+本目录只存在于 fork [robotslacker/moraine](https://github.com/robotslacker/moraine) 的 `poc-restapi` 分支，**不提交上游**。
+fork 的 `main` 是上游加 fork 专用的 CI workflow，只靠 Sync fork 更新。给上游的 PR 一律从 `upstream/main` 拉分支，不要从 `poc-restapi` 拉，这样本目录不会混进去。`poc-restapi` 是 `main` 加本目录，再加需要验证、尚未被上游合并的 PR 分支（例如 #646）；PR 合并后，下次同步时重建这个分支，不再带它们。
 
 ## 防的是什么
 
@@ -54,14 +54,14 @@ SKIP_BUILD=1 SLACKERDB_DIR=C:/src/slackerdb slackerdb/check.sh
 ```bash
 git fetch upstream origin
 git switch main && git merge --ff-only origin/main   # main 先用 Sync fork 同步；需要时再合入新的 DuckDB 版本
-git switch poc-slackerdb && git rebase main          # 需要验证的 PR 分支，先合入这里
+git switch poc-restapi && git rebase main            # 需要验证的 PR 分支，先合入这里
 slackerdb/check.sh                                   # 全过才推送
-git push --force-with-lease origin poc-slackerdb
+git push --force-with-lease origin poc-restapi
 ```
 
 失败时的处理：
 
-- **版本对齐失败**：上游换了 DuckDB 版本。SlackerDB 先把 `duckdb_jdbc` 升到同一版本并通过自己的测试，fork 再跟进；在此之前不要把 `poc-slackerdb` 作为可用版本发布。
+- **版本对齐失败**：上游换了 DuckDB 版本。SlackerDB 先把 `duckdb_jdbc` 升到同一版本并通过自己的测试，fork 再跟进；在此之前不要把 `poc-restapi` 作为可用版本发布。
 - **Rust 测试消失**：上游合并我们的 PR 时可能改了测试名。确认修复仍在后，把 `rust-tests.txt` 改成新名字。例如 2026-12-08 同步时，#583 的测试改名为 `large_futures_complete_on_worker_sized_stacks`，#560 被上游重写后的测试在集成测试 `crates/moraine/tests/attach_auth.rs` 里（写作 `moraine:attach_auth`）。
 - **契约失败**：说明上游行为变了。先判断是上游有意为之（SlackerDB 跟着改，例如错误文本变了就改 `SqlStateMapper`），还是回归（给上游提 issue，fork 里保留修复）。
 

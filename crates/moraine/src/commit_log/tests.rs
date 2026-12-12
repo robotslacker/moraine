@@ -1064,6 +1064,40 @@ async fn a_committer_reading_steadily_sees_a_peers_commit_at_once() {
     second.close().await.unwrap();
 }
 
+/// Acquiring a scope asks a session once whether its view is fresh. The
+/// answer decides which view the scope reads; a view already built is kept
+/// whatever a second answer would say, so a second question is a round trip
+/// for nothing.
+#[tokio::test]
+async fn acquiring_a_scope_asks_about_freshness_once() {
+    let object_store = Arc::new(InMemory::new());
+    bootstrapped(object_store.clone(), "lake").await;
+    let provider = Arc::new(TestProvider::default());
+    let committer = Catalog::open(
+        object_store,
+        CatalogOptions {
+            commit_log: Some(provider.clone()),
+            ..options_at("lake")
+        },
+    )
+    .await
+    .unwrap();
+
+    committer
+        .commit_materialized(|tx| tx.create_schema("landed").map(|_| ()))
+        .await
+        .unwrap();
+    let before = provider.reuse_checks();
+    committer.materialized().await.unwrap();
+    let asked = provider.reuse_checks() - before;
+
+    assert_eq!(
+        asked, 1,
+        "one scope acquisition asked about freshness {asked} times"
+    );
+    committer.close().await.unwrap();
+}
+
 /// A fixed read sees committed state without requesting a live-reader poll.
 #[tokio::test]
 async fn a_read_only_log_scope_does_not_refresh_the_live_reader() {
@@ -1210,6 +1244,48 @@ async fn acknowledged_log_commits_are_visible_to_fixed_readers() {
 }
 
 mod name_migration;
+
+/// Every open over one store names that one store to the library, whatever
+/// transport the open wraps the handle in.
+#[tokio::test]
+async fn the_hooks_name_the_store_the_caller_opened() {
+    let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let provider = Arc::new(TestProvider::default());
+    let options = CatalogOptions {
+        commit_log: Some(provider.clone()),
+        ..options_at("named")
+    };
+    let first = Catalog::open(object_store.clone(), options.clone())
+        .await
+        .unwrap();
+    let second = Catalog::open(object_store.clone(), options).await.unwrap();
+
+    let opened = crate::StoreIdentity::of(&object_store);
+    let named = provider.named_stores();
+    assert!(!named.is_empty(), "the opens hand the library their hooks");
+    assert!(
+        named.iter().all(|store| *store == opened),
+        "every open names the store the caller opened: {named:?} is not all {opened:?}"
+    );
+    second.close().await.unwrap();
+    first.close().await.unwrap();
+}
+
+/// A store a caller built for itself is a store of its own, however another
+/// store is pathed.
+#[tokio::test]
+async fn separate_handles_are_separate_stores() {
+    let first: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let second: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    assert_ne!(
+        crate::StoreIdentity::of(&first),
+        crate::StoreIdentity::of(&second)
+    );
+    assert_eq!(
+        crate::StoreIdentity::of(&first),
+        crate::StoreIdentity::of(&Arc::clone(&first))
+    );
+}
 
 async fn demote(
     object_store: Arc<dyn object_store::ObjectStore>,

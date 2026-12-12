@@ -89,9 +89,9 @@ live with the owning document.
 | `FLUSH_INTERVAL_MS` | `CatalogOptions::flush_interval`, zero maps to continuous flush | 100 |
 | `FLUSH_ON_COMMIT` | `CatalogOptions::flush_on_commit` | `false` |
 | `READER_POLL_INTERVAL_MS` | `CatalogOptions::reader_poll_interval` | 10000 |
-| `STORAGE_TIMEOUT_MS` | the handle's `StorageWatch`, see [the read path](0007-read-path-and-caching.md#the-statements-storage-timeout); zero waits without bound | 120000 |
+| `STORAGE_TIMEOUT_MS` | the handle's `StorageWatch`, see [the read path](0007-read-path-and-caching.md#cancellation-and-the-statements-storage-timeout); zero waits without bound | 120000 |
 | `CHECKPOINT` | `CatalogOptions::checkpoint`, read-only attach only | unset |
-| `CACHE_DIR`, `CACHE_SIZE`, `CACHE_MEMORY`, `CACHE_AUXILIARY_PERCENT` | the cache settings below, which these stand in for on the first attach; accepted for existing attaches | the settings |
+| `CACHE_DIR`, `CACHE_SIZE`, `CACHE_MEMORY`, `CACHE_PARQUET_PERCENT` | the cache settings below, which these stand in for on the first attach; accepted for existing attaches | the settings |
 | `CACHE_PUTS` | `CatalogOptions::cache_puts` | `true` |
 | `CACHE_COMPACTION_PUTS` | `CatalogOptions::cache_compaction_puts` | `true` |
 | `MAINTENANCE_INTERVAL`, `MAINTENANCE_BATCH_SIZE`, `MAINTENANCE_TABLE_BATCHES`, `MAINTENANCE_PROGRESS`, `MAINTENANCE_SWEEP_INDEXES` | shim `MaintenanceConfig`, see [maintenance](0010-maintenance.md) | pass disabled |
@@ -150,10 +150,17 @@ when given.
 | `moraine_cache_dir` | `CatalogOptions::cache_dir`, see [the read path](0007-read-path-and-caching.md) | unset |
 | `moraine_cache_size` | `CatalogOptions::cache_size` | 16 GiB |
 | `moraine_cache_memory` | `CatalogOptions::cache_memory` | 640 MiB |
-| `moraine_cache_auxiliary_percent` | `CatalogOptions::cache_auxiliary_percent`, capped at 50 | one eightieth of the budget |
+| `moraine_cache_parquet_percent` | `CatalogOptions::cache_parquet_percent`, capped at 50 | one eightieth of the budget |
 | `moraine_working_memory`, `moraine_staging_memory`, `moraine_commit_memory`, `moraine_store_memory`, `moraine_summary_memory`, `moraine_host_memory`, `moraine_host_headroom` | `moraine_configure_memory` → `configure_memory(MemoryBudgets)`, once per process, before the host check | the read path's defaults |
 
 `moraine_summary_scan_threads` is read per statement rather than at attach.
+
+The Parquet metadata share was once called the auxiliary share. Its former
+names stay accepted: the `moraine_cache_auxiliary_percent` setting and the
+`CACHE_AUXILIARY_PERCENT` attach option both set the same share, with the
+`parquet` name winning when a caller gives both, and `moraine_cache_status`
+and `moraine_memory_tally` serve `auxiliary_metadata_*` columns alongside the
+`parquet_metadata_*` ones they duplicate.
 
 ## Catalog tables
 
@@ -327,8 +334,12 @@ caller requests them. User time travel validates retention before returning
 rows. Internal schema reconstruction may read definitions from an expired
 snapshot to decode surviving files; that exception never admits expired data
 snapshots. File-list filters are conservative pruning hints; DuckDB retains the
-predicate needed to evaluate the query. Projection preserves field identities,
-including nested fields and renamed columns.
+predicate needed to evaluate the query. The shim passes the columns those
+filters name to the statistics cursor, which then reads no other column's
+rows; the shim derives that set from the same pushdown information it later
+evaluates, so narrowing the read cannot narrow what a scan returns.
+Projection preserves field identities, including nested fields and renamed
+columns.
 
 Results cross the existing bounded cursor and Arrow interfaces. A typed method
 must not replace a scoped cursor with a whole-catalog dump. Cache entries retain
@@ -545,25 +556,25 @@ never blocks on a runtime, so a pure-Rust host drives the same core on its own
 runtime. A catalog operation never calls back into DuckDB, so there is no
 re-entrant FFI chain and no nested `block_on`.
 
-DuckDB offers no interrupt callback to a storage
-extension, only `ClientContext::IsInterrupted()`, an atomic load any thread may
-perform, and `BlockingInterruptCheck()`, which also throws once the statement's
+DuckDB offers no interrupt callback to a storage extension, only
+`ClientContext::IsInterrupted()`, an atomic load any thread may perform, and
+`BlockingInterruptCheck()`, which also throws once the statement's
 `max_execution_time` has passed. Every cancellable entry point therefore takes a
 trailing `MoraineInterruptProbe probe, void *probe_ctx` pair, and the shim
 passes `moraine_shim_is_interrupted` with the `ClientContext`; the probe reports
 an interrupt or an expired deadline alike, since DuckDB enforces the deadline
-only where its own operators check in. A null probe makes the
-call non-cancellable. `block_on_cancellable_within` races the core future in a
+only where its own operators check in. A null probe makes the call
+non-cancellable. `block_on_cancellable_within` races the core future in a
 `biased` `tokio::select!` against a loop that ticks the probe every
 `INTERRUPT_POLL_INTERVAL` of 100 ms, with the probe branch first so a standing
 interrupt wins a tie. A third branch polls the handle's `StorageWatch` on the
 same tick and reports `STORAGE_UNAVAILABLE` once the attach's stores have
-answered nothing for its timeout, as [the read
-path](0007-read-path-and-caching.md#the-statements-storage-timeout) specifies.
-A fourth, `STATEMENT_DEADLINE` of one hour, reports `INTERRUPTED` for a call
-that outruns it. The probe is per call, so one connection's interrupt cannot
-cancel another's query on the same handle. The signal is level-triggered and
-nothing consumes it.
+answered nothing for its timeout, as
+[the read path](0007-read-path-and-caching.md#cancellation-and-the-statements-storage-timeout)
+specifies. A fourth, `STATEMENT_DEADLINE` of one hour, reports `INTERRUPTED` for
+a call that outruns it. The probe is per call, so one connection's interrupt
+cannot cancel another's query on the same handle. The signal is level-triggered
+and nothing consumes it.
 
 DuckLake runs its metadata SQL on a connection it creates and never hands out,
 so that context's flag cannot be set by a user. `MoraineMetadataManager::Query`

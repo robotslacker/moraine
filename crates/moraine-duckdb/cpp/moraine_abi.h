@@ -440,11 +440,11 @@ typedef struct MoraineCacheStatus {
   // Configured disk capacity when `has_block_disk` is true.
   uint64_t block_disk_capacity_bytes;
   // Memory reserved for parsed Parquet metadata.
-  uint64_t auxiliary_metadata_capacity_bytes;
+  uint64_t parquet_metadata_capacity_bytes;
   // Memory currently occupied by parsed Parquet metadata.
-  uint64_t auxiliary_metadata_occupancy_bytes;
+  uint64_t parquet_metadata_occupancy_bytes;
   // Parsed Parquet metadata entries evicted from memory.
-  uint64_t auxiliary_metadata_evictions;
+  uint64_t parquet_metadata_evictions;
 } MoraineCacheStatus;
 
 // Process-wide counts of what published row summaries have done.
@@ -472,7 +472,7 @@ typedef struct MoraineMemoryTally {
   // Process-wide SlateDB data-block cache occupancy.
   uint64_t cache_block_bytes;
   // Process-wide parsed Parquet metadata occupancy.
-  uint64_t auxiliary_metadata_bytes;
+  uint64_t parquet_metadata_bytes;
   // Equality-index entries derived by the last commit.
   uint64_t last_commit_index_entries;
   // Encoded bytes in the last commit's batch.
@@ -1401,6 +1401,21 @@ typedef struct MoraineInlineFileDeleteRow {
 // UTF-8, NUL-terminated message valid only for the duration of the call.
 typedef void (*MoraineLogSink)(void *ctx, int32_t level, const char *message);
 
+// One column's inclusive range as a scan pushes it down, each side the
+// value in the text DuckLake writes its statistics with. A null side is
+// unbounded.
+typedef struct MoraineColumnRange {
+  // Field id of the column the range applies to.
+  uint64_t column_id;
+  // The type the scan read the column as; a range excludes nothing where
+  // the catalog records the column as another, nor where this is null.
+  const char *column_type;
+  // Lowest value the scan can match, or null for unbounded.
+  const char *lower;
+  // Highest value the scan can match, or null for unbounded.
+  const char *upper;
+} MoraineColumnRange;
+
 // One file-level change and its independently owned masks.
 typedef struct MoraineFileChangeRow {
   // Registered data file; non-null in a successful result.
@@ -1538,7 +1553,7 @@ int32_t moraine_attach_with_options(const char *path,
                                     const char *cache_dir,
                                     uint64_t cache_size_bytes,
                                     uint64_t cache_memory_bytes,
-                                    uint32_t cache_auxiliary_percent,
+                                    uint32_t cache_parquet_percent,
                                     bool cache_puts,
                                     bool cache_compaction_puts,
                                     const char *data_path,
@@ -1566,7 +1581,7 @@ int32_t moraine_attach_with_wal_store(const char *path,
                                       const char *cache_dir,
                                       uint64_t cache_size_bytes,
                                       uint64_t cache_memory_bytes,
-                                      uint32_t cache_auxiliary_percent,
+                                      uint32_t cache_parquet_percent,
                                       bool cache_puts,
                                       bool cache_compaction_puts,
                                       const char *data_path,
@@ -2260,6 +2275,32 @@ int32_t moraine_cache_tally_tiers(uint64_t *out_metadata_disk_hits, uint64_t *ou
 int32_t moraine_catalog_cache_tally_tiers(struct MoraineCatalogHandle *handle,
                                           uint64_t *out_metadata_disk_hits,
                                           uint64_t *out_block_disk_hits);
+
+// Table-scoped metadata scans that replayed a decoded file list the
+// catalog cache held, those that walked the store instead, and the data
+// files a pushed-down range excluded before a scan read them, summed
+// over scans.
+// Process-wide; [`moraine_catalog_cache_tally_file_lists`] narrows to
+// one attach.
+//
+// # Safety
+//
+// Every out-pointer must be valid and writable for the duration of the
+// call.
+int32_t moraine_cache_tally_file_lists(uint64_t *out_hits,
+                                       uint64_t *out_misses,
+                                       uint64_t *out_files_admitted);
+
+// As [`moraine_cache_tally_file_lists`], for one attach.
+//
+// # Safety
+//
+// `handle` must be a live catalog handle and every out-pointer valid and
+// writable for the duration of the call.
+int32_t moraine_catalog_cache_tally_file_lists(struct MoraineCatalogHandle *handle,
+                                               uint64_t *out_hits,
+                                               uint64_t *out_misses,
+                                               uint64_t *out_files_admitted);
 
 // The counts [`moraine_cache_tally`] reports, narrowed to what the
 // catalog `handle` names has spent since it attached.
@@ -3484,15 +3525,27 @@ int32_t moraine_metadata_cursor_at_snapshot(struct MoraineMetadataCursor *cursor
                                             struct MoraineError *err);
 
 // Opens a fixed metadata scan; `u64::MAX` means no table or live bound. For
-// the snapshot kinds the bound is the first snapshot id read.
+// the snapshot kinds the bound is the first snapshot id read. `columns`
+// scopes a file-column-stats scan to those column field ids, and an empty
+// list reads every column; any other kind refuses a non-empty list.
+// `ranges` skips the data files whose recorded bounds put them outside
+// every range, which needs a table scope and a file-keyed kind; a file
+// whose bound was never recorded is always read.
 //
 // # Safety
-// `handle` must be live; `out` writable; `err` null or writable. The probe
-// must be callable with its context from any thread during this call.
+// `handle` must be live; `out` writable; `err` null or writable; `columns`
+// and `ranges` null only with a zero length, else readable for their
+// lengths, and each range's type and bound sides null or NUL-terminated
+// UTF-8. The probe must be callable with its context from any thread
+// during this call.
 int32_t moraine_metadata_cursor_open(struct MoraineCatalogHandle *handle,
                                      int32_t table_kind,
                                      uint64_t table_id,
                                      uint64_t live_bound,
+                                     const uint64_t *columns,
+                                     size_t columns_len,
+                                     const struct MoraineColumnRange *ranges,
+                                     size_t ranges_len,
                                      struct MoraineMetadataCursor **out,
                                      MoraineInterruptProbe probe,
                                      void *probe_ctx,

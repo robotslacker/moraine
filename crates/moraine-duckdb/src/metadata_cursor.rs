@@ -1,16 +1,19 @@
 //! Streaming metadata pages over a retained catalog read scope.
 
 mod file_changes;
-use std::{ffi::c_void, sync::Mutex};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    sync::Mutex,
+};
 
 pub use file_changes::*;
 use moraine::ffi_support::{
     TableKind,
-    metadata_cursor::{MetadataCursor, MetadataPage, SnapshotSelection},
+    metadata_cursor::{ColumnRange, MetadataCursor, MetadataPage, SnapshotSelection},
 };
 
 use crate::{
-    abi::{borrow, guard, guard_into, write_reserved_array},
+    abi::{borrow, borrow_slice, guard, guard_into, write_reserved_array},
     dumps::{
         DumpRow, MoraineColumnMappingRow, MoraineColumnRow, MoraineDataFileRow,
         MoraineDeleteFileRow, MoraineFileColumnStatsRow, MoraineMacroRow, MorainePartitionInfoRow,
@@ -123,18 +126,46 @@ pub unsafe extern "C" fn moraine_metadata_cursor_at_snapshot(
     }
 }
 
+/// One column's inclusive range as a scan pushes it down, each side the
+/// value in the text DuckLake writes its statistics with. A null side is
+/// unbounded.
+#[repr(C)]
+pub struct MoraineColumnRange {
+    /// Field id of the column the range applies to.
+    pub column_id: u64,
+    /// The type the scan read the column as; a range excludes nothing where
+    /// the catalog records the column as another, nor where this is null.
+    pub column_type: *const c_char,
+    /// Lowest value the scan can match, or null for unbounded.
+    pub lower: *const c_char,
+    /// Highest value the scan can match, or null for unbounded.
+    pub upper: *const c_char,
+}
+
 /// Opens a fixed metadata scan; `u64::MAX` means no table or live bound. For
-/// the snapshot kinds the bound is the first snapshot id read.
+/// the snapshot kinds the bound is the first snapshot id read. `columns`
+/// scopes a file-column-stats scan to those column field ids, and an empty
+/// list reads every column; any other kind refuses a non-empty list.
+/// `ranges` skips the data files whose recorded bounds put them outside
+/// every range, which needs a table scope and a file-keyed kind; a file
+/// whose bound was never recorded is always read.
 ///
 /// # Safety
-/// `handle` must be live; `out` writable; `err` null or writable. The probe
-/// must be callable with its context from any thread during this call.
+/// `handle` must be live; `out` writable; `err` null or writable; `columns`
+/// and `ranges` null only with a zero length, else readable for their
+/// lengths, and each range's type and bound sides null or NUL-terminated
+/// UTF-8. The probe must be callable with its context from any thread
+/// during this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_metadata_cursor_open(
     handle: *mut MoraineCatalogHandle,
     table_kind: i32,
     table_id: u64,
     live_bound: u64,
+    columns: *const u64,
+    columns_len: usize,
+    ranges: *const MoraineColumnRange,
+    ranges_len: usize,
     out: *mut *mut MoraineMetadataCursor,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
@@ -148,16 +179,27 @@ pub unsafe extern "C" fn moraine_metadata_cursor_open(
         let handle = unsafe { borrow(handle, "handle") }?;
         let kind = TableKind::try_from(table_kind)
             .map_err(|_| AbiError::invalid_argument("unknown metadata kind"))?;
+        // SAFETY: caller contract — `columns` is readable for its length.
+        let columns = unsafe { borrow_slice(columns, columns_len, "columns") }?;
+        // SAFETY: caller contract — `ranges` is readable for its length.
+        let ranges = unsafe { borrow_slice(ranges, ranges_len, "ranges") }?;
+        let ranges = ranges
+            .iter()
+            // SAFETY: caller contract — each side is null or a C string.
+            .map(|range| unsafe { column_range(range) })
+            .collect::<Result<Vec<_>, _>>()?;
         // SAFETY: the caller supplies the callback and context lifetime.
         let cursor = unsafe {
             handle.block_on_cancellable(
                 probe,
                 probe_ctx,
-                MetadataCursor::open(
+                MetadataCursor::open_pruned(
                     handle.catalog.reads(),
                     kind,
                     (table_id != u64::MAX).then_some(table_id),
                     (live_bound != u64::MAX).then_some(live_bound),
+                    &ranges,
+                    columns,
                 ),
             )
         }?;
@@ -165,6 +207,38 @@ pub unsafe extern "C" fn moraine_metadata_cursor_open(
     };
     // SAFETY: `err` and `out` validity is this function's own safety contract.
     unsafe { guard_into(err, out, || attempt().map(Box::into_raw)) }
+}
+
+/// Copies one pushed-down range out of the caller's memory.
+///
+/// # Safety
+/// The type and each bound side must be null or a NUL-terminated string
+/// readable for the duration of this call.
+unsafe fn column_range(range: &MoraineColumnRange) -> Result<ColumnRange, AbiError> {
+    // SAFETY: forwarded caller contract.
+    let side = |bound: *const c_char| unsafe { bound_text(bound) };
+    Ok(ColumnRange {
+        column_id: range.column_id,
+        column_type: side(range.column_type)?.unwrap_or_default(),
+        lower: side(range.lower)?,
+        upper: side(range.upper)?,
+    })
+}
+
+/// A bound side as an owned string; null is unbounded.
+///
+/// # Safety
+/// `bound` must be null or a NUL-terminated string readable for the
+/// duration of this call.
+unsafe fn bound_text(bound: *const c_char) -> Result<Option<String>, AbiError> {
+    if bound.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: non-null checked above; caller contract for the rest.
+    unsafe { CStr::from_ptr(bound) }
+        .to_str()
+        .map(|text| Some(text.to_owned()))
+        .map_err(|_| AbiError::invalid_argument("a column range bound is not UTF-8"))
 }
 
 /// Releases a cursor and its read scope; null is a no-op.
@@ -186,14 +260,14 @@ pub unsafe extern "C" fn moraine_metadata_cursor_free(cursor: *mut MoraineMetada
 /// # Safety
 /// The cursor must be live, outputs writable, and the probe and error pointers
 /// must satisfy the cursor-open contract.
-unsafe fn next_page<Row: DumpRow>(
+unsafe fn next_page<Row: DumpRow, Held: std::borrow::Borrow<Row::Record>>(
     cursor: *mut MoraineMetadataCursor,
     out_items: *mut *mut Row,
     out_len: *mut usize,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
     err: *mut MoraineError,
-    fetch: impl AsyncFnOnce(&mut MetadataCursor) -> moraine::Result<MetadataPage<Row::Record>>,
+    fetch: impl AsyncFnOnce(&mut MetadataCursor) -> moraine::Result<MetadataPage<Held>>,
 ) -> i32 {
     let attempt = || {
         if cursor.is_null() || out_items.is_null() || out_len.is_null() {
@@ -214,7 +288,7 @@ unsafe fn next_page<Row: DumpRow>(
                 .handle
                 .block_on_cancellable(probe, probe_ctx, fetch(&mut cursor))
         }?;
-        let rows = convert_rows::<Row>(page.records)?;
+        let rows = convert_rows::<Row, _>(page.records)?;
         *held = Some(cursor);
         Ok(rows)
     };
@@ -1059,6 +1133,10 @@ mod tests {
                     10,
                     u64::MAX,
                     u64::MAX,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
                     &raw mut cursor,
                     None,
                     ptr::null_mut(),
@@ -1116,6 +1194,10 @@ mod tests {
                         10,
                         u64::MAX,
                         u64::MAX,
+                        ptr::null(),
+                        0,
+                        ptr::null(),
+                        0,
                         &raw mut cursor,
                         None,
                         ptr::null_mut(),

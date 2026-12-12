@@ -4,10 +4,16 @@
 //! [`crate::transaction`] drives it.
 
 mod census;
-mod handle;
+pub(crate) mod file_bounds;
+pub(crate) mod handle;
+
+pub(crate) use handle::{
+    cache::{occupancy as lookup_occupancy, settle as settle_lookup_capacity},
+    file_records::{FileRecords, ReadPoint, holds_decoded_list},
+};
+pub(crate) mod folded_head;
 pub(crate) mod index_policy;
 pub(crate) mod inline;
-pub(crate) mod projection;
 mod schema_projection;
 pub use crate::transaction::read_scope::{CatalogCursor, ReadScope};
 mod snapshot;

@@ -2,10 +2,12 @@
 //! through.
 
 mod backfill;
+pub(crate) mod cache;
+pub(crate) mod file_records;
 mod index_build;
 mod index_lookup;
 mod index_predicate;
-mod index_probe_cache;
+mod index_probe;
 pub use index_predicate::{IndexComparison, IndexPredicate, IndexPredicateRows};
 mod index_read_scope;
 mod index_verify;
@@ -15,9 +17,9 @@ mod inline_scan;
 mod maintenance;
 #[cfg(test)]
 mod memory_fixture;
-mod migration_store;
+pub(crate) mod migration_store;
 mod mutations;
-mod revision_memo;
+mod read_tally;
 mod row_location;
 mod row_lookup;
 use crate::transaction::table_read;
@@ -26,10 +28,7 @@ mod table_warm;
 mod tests;
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -51,20 +50,21 @@ use tracing::{info, warn};
 #[cfg(test)]
 use crate::CatalogSnapshot;
 use crate::{
+    cache::{
+        CacheCounters, CacheTally, MemoryTally, ObjectStoreTally, cache_status, metadata_shortfall,
+        shared::Shared,
+    },
     catalog::{
-        RecentRow, SnapshotId, StoreCheckpoint, TableId, Timestamp, projection::ProjectionCache,
+        RecentRow, SnapshotId, StoreCheckpoint, TableId, Timestamp, folded_head::FoldedHeadState,
     },
     commit_log::LogCommitter,
     data_file,
     error::{Error, Result},
     store::{
-        cache::{
-            CacheCounters, CacheTally, MemoryTally, ObjectStoreTally, cache_status,
-            metadata_shortfall,
-        },
         census,
         handle::{ReadHandle, ReadSession},
         open::{self, StoreBuilder},
+        read::file_bounds::{ColumnBounds, PrunedFiles, probe_bytes},
     },
     transaction::{
         MigrationReport, Transaction, commit, commit::MIN_FORMAT_VERSION, migration,
@@ -89,45 +89,6 @@ pub struct MigrationRequest {
     pub checkpoint: bool,
 }
 
-/// How a handle has served its reads, for the diagnostics a slow attach
-/// needs.
-#[derive(Debug, Default)]
-struct ReadTally {
-    #[cfg(test)]
-    materializations: AtomicU64,
-    #[cfg(test)]
-    refreshes: AtomicU64,
-    #[cfg(test)]
-    cache_hits: AtomicU64,
-    head_reads: AtomicU64,
-    /// Read transactions opened on the writer.
-    read_transactions: AtomicU64,
-    #[cfg(test)]
-    materialize_micros: AtomicU64,
-    #[cfg(test)]
-    current_scans: AtomicU64,
-}
-
-#[cfg(test)]
-impl ReadTally {
-    /// Records a full rebuild and reports it, with the running totals that
-    /// make one attach's behaviour legible in a log.
-    fn materialized(&self, elapsed: Duration) {
-        let count = self.materializations.fetch_add(1, Ordering::Relaxed) + 1;
-        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        let total = self.materialize_micros.fetch_add(micros, Ordering::Relaxed) + micros;
-        info!(
-            elapsed_ms = crate::telemetry::milliseconds(elapsed),
-            materializations = count,
-            total_ms = crate::telemetry::milliseconds(Duration::from_micros(total)),
-            cache_hits = self.cache_hits.load(Ordering::Relaxed),
-            refreshes = self.refreshes.load(Ordering::Relaxed),
-            head_reads = self.head_reads.load(Ordering::Relaxed),
-            "materialized the catalog from `current`"
-        );
-    }
-}
-
 /// Where a store lives, for the admin-surface verbs that address it by
 /// path rather than through the open handle.
 struct StoreLocation {
@@ -146,7 +107,7 @@ pub(crate) enum Store {
     Writer {
         db: Db,
         pacer: Arc<commit::FlushPacer>,
-        counters: Arc<crate::store::cache::CacheCounters>,
+        counters: Arc<crate::cache::CacheCounters>,
     },
     /// A read-only reader following the manifest, shared into read sessions.
     Reader(Arc<DbReader>),
@@ -159,6 +120,24 @@ pub(crate) enum Store {
 }
 
 impl Store {
+    /// The block cache a warm populates.
+    pub(crate) fn block_cache(&self) -> &(dyn slatedb::DbCacheManagerOps + Sync) {
+        match self {
+            Self::Writer { db, .. } => db,
+            Self::Reader(reader) | Self::Committer { reader, .. } => reader.as_ref(),
+        }
+    }
+
+    /// The manifest the store follows.
+    pub(crate) fn manifest(&self) -> slatedb::VersionedManifest {
+        match self {
+            Self::Writer { db, .. } => db.status().current_manifest,
+            Self::Reader(reader) | Self::Committer { reader, .. } => {
+                reader.status().current_manifest
+            }
+        }
+    }
+
     /// A read side over the store itself, each read atomic on its own.
     pub(crate) fn read_handle(&self) -> ReadHandle<'_> {
         match self {
@@ -292,10 +271,10 @@ pub struct CatalogOptions {
     /// write buffers, staging, DuckDB, and allocator overhead require
     /// additional memory.
     pub cache_memory: Option<u64>,
-    /// Percent of each cache budget the auxiliary slot takes, for parsed
+    /// Percent of each cache budget the Parquet slot takes, for parsed
     /// Parquet metadata and file row summaries. Process-wide and settled by
     /// the first attach; unset takes one eightieth of each configured budget.
-    pub cache_auxiliary_percent: Option<u32>,
+    pub cache_parquet_percent: Option<u32>,
     /// Whether flushed SST metadata and data blocks enter
     /// the process-shared decoded cache on write. Works with or without
     /// [`cache_dir`](Self::cache_dir); admitted blocks remain subject to
@@ -349,7 +328,7 @@ impl Default for CatalogOptions {
             cache_identity: None,
             cache_size: None,
             cache_memory: None,
-            cache_auxiliary_percent: None,
+            cache_parquet_percent: None,
             cache_puts: true,
             cache_compaction_puts: true,
             external_compaction: false,
@@ -365,7 +344,7 @@ impl Default for CatalogOptions {
 /// format after any adoption, its pacer, and the log it commits through.
 struct OpenedWriter {
     db: Db,
-    cache: Arc<crate::store::cache::CacheCounters>,
+    cache: Arc<crate::cache::CacheCounters>,
     format: u64,
     pacer: Arc<commit::FlushPacer>,
 }
@@ -384,7 +363,7 @@ fn writer_store_builder<'a>(
         .cache_identity(options.cache_identity)
         .cache_size(options.cache_size)
         .cache_memory(options.cache_memory)
-        .cache_auxiliary_percent(options.cache_auxiliary_percent)
+        .cache_parquet_percent(options.cache_parquet_percent)
         .cache_puts(options.cache_puts)
         .cache_compaction_puts(options.cache_compaction_puts)
         .external_compaction(external_compaction(options))
@@ -492,7 +471,11 @@ impl crate::TakeStore for Folder {
 }
 
 /// What the catalog hands the library with the store or reader it opened.
+/// `identity` names the store the caller opened, which `object_store` cannot:
+/// an open wraps it in transports of its own, so a library holding state per
+/// store has nothing else to key on.
 fn catalog_hooks(
+    identity: crate::StoreIdentity,
     object_store: &Arc<dyn ObjectStore>,
     options: &CatalogOptions,
 ) -> crate::CatalogHooks {
@@ -504,6 +487,7 @@ fn catalog_hooks(
         inspect: Arc::new(inspect_head_stamp),
         path: options.path.clone(),
         object_store: Arc::clone(object_store),
+        store_identity: identity,
     }
 }
 
@@ -537,7 +521,7 @@ fn commit_log_provider(options: &CatalogOptions) -> Option<Arc<dyn crate::Commit
 /// format it stands at, and the scopes its transactions read through.
 type OpenedReader = (
     Arc<DbReader>,
-    Arc<crate::store::cache::CacheCounters>,
+    Arc<crate::cache::CacheCounters>,
     u64,
     Arc<reader_scopes::ReaderScopes>,
 );
@@ -555,7 +539,7 @@ async fn open_anchored_reader(
         options.clone(),
         None,
         reuse,
-        crate::store::cache::store_counters(),
+        crate::cache::store_counters(),
     ));
     let opening = Instant::now();
     let (anchor, cache) = scopes.anchor().await?;
@@ -653,7 +637,7 @@ fn warn_if_block_cache_cannot_hold_index(path: &str, index_bytes: Option<u64>) {
     let status = cache_status();
     let attached_stores = status.attached_stores.max(1);
     let share_bytes = status.block_capacity_bytes / attached_stores;
-    if let Some(shortfall) = crate::store::cache::index_share_shortfall(
+    if let Some(shortfall) = crate::cache::index_share_shortfall(
         index_bytes,
         status.block_capacity_bytes,
         attached_stores,
@@ -749,16 +733,6 @@ pub type CommitMember<'a> = &'a (
 > + Sync
     );
 
-/// Ceilings for the per-revision memos beside the probe cache: located
-/// candidates are a few tens of bytes per row; a deletion ledger can run to
-/// hundreds of thousands of positions.
-const LOCATED_MEMO_BYTES: usize = 8 * 1024 * 1024;
-/// Positions are eight bytes a row, held for both halves of one located
-/// change rather than for a table's history.
-const POSITIONED_MEMO_BYTES: usize = 8 * 1024 * 1024;
-const LEDGER_MEMO_BYTES: usize = 32 * 1024 * 1024;
-const MEMO_ENTRIES: usize = 4096;
-
 /// The read surface of a moraine catalog: cheap to clone, drives every
 /// read. This is what a read-only attach hands back, and what a
 /// read-write [`Catalog`] derefs to.
@@ -800,32 +774,13 @@ pub struct ReadOnlyCatalog {
     pinned: Option<Arc<index_read_scope::PinnedRead>>,
     reader_scopes: Option<Arc<reader_scopes::ReaderScopes>>,
     store: Arc<Store>,
-    reads: Arc<ReadTally>,
+    reads: Arc<read_tally::ReadTally>,
     cache: Arc<CacheCounters>,
     data_reads: Arc<data_file::DataStoreCounters>,
-    row_lookups: Arc<row_lookup::RowLookupCache>,
-    index_probes: Arc<index_probe_cache::IndexProbeCache>,
-    /// The exact positions a request's rows sit at, keyed by the rows asked
-    /// for; the scan and the deletion of one located change position once.
-    positioned_files: Arc<
-        revision_memo::RevisionMemo<
-            row_location::PositioningKey,
-            Vec<row_location::PositionedFile>,
-        >,
-    >,
-    /// The file candidates a resolved probe's row ids located, keyed by
-    /// those ids; a rebind at the same revision locates nothing twice.
-    located_rows: Arc<revision_memo::RevisionMemo<Vec<u64>, Vec<crate::catalog::FileRowCandidate>>>,
-    /// A table's committed inlined deletions by data file, read once per
-    /// revision however many scans a statement opens.
-    inlined_file_deletes: Arc<
-        revision_memo::RevisionMemo<
-            u64,
-            std::collections::HashMap<u64, std::collections::HashSet<u64>>,
-        >,
-    >,
+    row_lookups: Arc<row_lookup::RowLookupCounters>,
+    retained: Arc<cache::CatalogCache>,
     location: Arc<StoreLocation>,
-    projections: Arc<std::sync::RwLock<ProjectionCache>>,
+    folded_head: Arc<std::sync::RwLock<FoldedHeadState>>,
     commits: Arc<commit::Coalescer>,
     // `None` on a read-only handle.
     writer_status: Option<watch::Receiver<DbStatus>>,
@@ -868,11 +823,11 @@ impl ReadOnlyCatalog {
     /// Invalidates revision-derived lookup bounds after a host-side conflict.
     /// Kept for callers using the former decoded-view invalidation API.
     pub fn forget_head_view(&self) {
-        crate::catalog::projection::invalidate_head_view(self.projections());
+        crate::catalog::folded_head::invalidate_head_view(self.folded_head());
     }
 
-    pub(crate) fn projections(&self) -> &Arc<std::sync::RwLock<ProjectionCache>> {
-        &self.projections
+    pub(crate) fn folded_head(&self) -> &Arc<std::sync::RwLock<FoldedHeadState>> {
+        &self.folded_head
     }
 
     /// Where this catalog's concurrent commits meet.
@@ -905,17 +860,50 @@ impl ReadOnlyCatalog {
         self.cache.tally()
     }
 
-    /// Estimated bytes in bounded row directories and scoped probe results,
-    /// outside the process-shared block-cache allowance. Catalog descriptors
-    /// are operation-owned. Shared allocations can be counted twice.
+    /// The set a former scan over `probe` left, where one still stands at
+    /// `revision`.
+    pub(crate) fn held_pruning(
+        &self,
+        revision: u64,
+        table: TableId,
+        probe: &Arc<Vec<ColumnBounds>>,
+    ) -> Option<Shared<PrunedFiles>> {
+        self.retained.pruned_files(revision, table, probe)
+    }
+
+    /// Holds what `probe` admits at `revision`, charging the cache for the
+    /// set and the probe keying it rather than working memory.
+    pub(crate) fn install_pruning(
+        &self,
+        revision: u64,
+        table: TableId,
+        probe: Arc<Vec<ColumnBounds>>,
+        mut pruned: PrunedFiles,
+    ) -> Shared<PrunedFiles> {
+        let bytes = usize::try_from(pruned.estimated_bytes().saturating_add(probe_bytes(&probe)))
+            .unwrap_or(usize::MAX)
+            .saturating_add(Shared::<PrunedFiles>::overhead());
+        pruned.release_charge();
+        let shared = Shared::new(pruned);
+        self.retained
+            .put_pruned_files(revision, table, probe, shared.clone(), bytes);
+        shared
+    }
+
+    /// Counts the data files one scan's pushed-down ranges admitted, of
+    /// every file its table holds.
+    pub(crate) fn record_files_admitted(&self, files: u64) {
+        self.cache.record_files_admitted(files);
+    }
+
+    /// Bytes this catalog's entries hold in the shared lookup cache: its row
+    /// and inline directories, index probes, located rows, positioned files,
+    /// inlined deletions, its tables' file lists, and the files its
+    /// predicates admitted. A value a reader still holds after its entry was
+    /// evicted is not counted. Catalog descriptors are operation-owned.
     #[must_use]
     pub fn projection_bytes(&self) -> u64 {
-        self.row_lookups
-            .estimated_bytes()
-            .saturating_add(self.index_probes.estimated_bytes())
-            .saturating_add(self.located_rows.estimated_bytes())
-            .saturating_add(self.positioned_files.estimated_bytes())
-            .saturating_add(self.inlined_file_deletes.estimated_bytes())
+        self.retained.retained_bytes()
     }
 
     /// Logical memory attributed to this catalog and the process-shared caches.
@@ -928,7 +916,7 @@ impl ReadOnlyCatalog {
             projection_bytes: self.projection_bytes(),
             cache_metadata_bytes: status.metadata_occupancy_bytes,
             cache_block_bytes: status.block_occupancy_bytes,
-            auxiliary_metadata_bytes: status.auxiliary_metadata_occupancy_bytes,
+            parquet_metadata_bytes: status.parquet_metadata_occupancy_bytes,
             last_commit_index_entries,
             last_commit_staged_bytes,
         }
@@ -969,24 +957,37 @@ impl ReadOnlyCatalog {
     /// scanned from the store.
     #[cfg(test)]
     pub(crate) fn tally_current_scan(&self) {
-        self.reads.current_scans.fetch_add(1, Ordering::Relaxed);
+        self.reads.note_current_scan();
     }
 
     /// The number of full current-subspace materializations.
     #[cfg(test)]
     pub(crate) fn full_entity_scans(&self) -> u64 {
-        self.reads.current_scans.load(Ordering::Relaxed)
+        self.reads.current_scans()
+    }
+
+    /// Records that one scan's ranges were resolved against the bound
+    /// entries in the store rather than a held set.
+    #[cfg(test)]
+    pub(crate) fn tally_bound_index_scan(&self) {
+        self.reads.note_bound_index_scan();
+    }
+
+    /// The number of times a scan's ranges were resolved from the store.
+    #[cfg(test)]
+    pub(crate) fn bound_index_scans(&self) -> u64 {
+        self.reads.bound_index_scans()
     }
 
     /// Records that a read resolved the head from the store.
     pub(crate) fn note_head_read(&self) {
-        self.reads.head_reads.fetch_add(1, Ordering::Relaxed);
+        self.reads.note_head_read();
     }
 
     /// How many read transactions this handle has opened on the writer.
     #[cfg(test)]
     pub(crate) fn read_transactions(&self) -> u64 {
-        self.reads.read_transactions.load(Ordering::Relaxed)
+        self.reads.read_transactions()
     }
 
     /// Refuses if this handle has lost the writer epoch, or its `Db` has
@@ -1232,13 +1233,13 @@ impl ReadOnlyCatalog {
                 commit::refuse_mid_migration(handle.borrow()).await?;
             } else {
                 let head = commit::read_head_value(handle.borrow()).await?;
-                commit::refuse_mid_migration_at(handle.borrow(), &self.projections, &head).await?;
+                commit::refuse_mid_migration_at(handle.borrow(), &self.folded_head, &head).await?;
             }
             return Ok(ReadSession::Pinned(handle));
         }
         let session = match self.store.as_ref() {
             Store::Writer { db, .. } => {
-                self.reads.read_transactions.fetch_add(1, Ordering::Relaxed);
+                self.reads.note_read_transaction();
                 ReadSession::Tx(db.begin(IsolationLevel::Snapshot).map_err(Error::from)?)
             }
             Store::Reader(reader) | Store::Committer { reader, .. } => {
@@ -1248,7 +1249,7 @@ impl ReadOnlyCatalog {
 
         let refused = async {
             let head = commit::read_head_value(session.handle()).await?;
-            commit::refuse_mid_migration_at(session.handle(), &self.projections, &head).await
+            commit::refuse_mid_migration_at(session.handle(), &self.folded_head, &head).await
         };
         if let Err(error) = refused.await {
             session.finish();
@@ -1341,7 +1342,7 @@ impl Catalog {
         )
         .await?;
         if !dry_run {
-            crate::catalog::projection::raise_format_floor(self.projections(), raised.to_format);
+            crate::catalog::folded_head::raise_format_floor(self.folded_head(), raised.to_format);
         }
         Ok(raised)
     }
@@ -1438,13 +1439,15 @@ impl Catalog {
     /// # Ok::<(), moraine::Error>(()) }).unwrap();
     /// ```
     pub async fn open(object_store: Arc<dyn ObjectStore>, options: CatalogOptions) -> Result<Self> {
+        let identity = crate::StoreIdentity::of(&object_store);
         let (opening, object_store, options) = opening_stores(object_store, options);
-        let catalog = Self::open_inner(object_store, options).await?;
+        let catalog = Self::open_inner(identity, object_store, options).await?;
         opening.mark_opened();
         Ok(catalog)
     }
 
     async fn open_inner(
+        identity: crate::StoreIdentity,
         object_store: Arc<dyn ObjectStore>,
         options: CatalogOptions,
     ) -> Result<Self> {
@@ -1457,7 +1460,13 @@ impl Catalog {
         }
         // A logged open takes a writer only if the log needs adoption.
         if let Some(provider) = commit_log_provider(&options) {
-            return Box::pin(Self::open_as_committer(object_store, options, provider)).await;
+            return Box::pin(Self::open_as_committer(
+                identity,
+                object_store,
+                options,
+                provider,
+            ))
+            .await;
         }
         let started = Instant::now();
         let located = Arc::clone(&object_store);
@@ -1490,10 +1499,10 @@ impl Catalog {
             "opened catalog read-write"
         );
         warn_if_slow_open_without_cache(&options, elapsed);
-        let projections = Arc::new(std::sync::RwLock::new(ProjectionCache::empty()));
+        let folded_head = Arc::new(std::sync::RwLock::new(FoldedHeadState::empty()));
         // The open already validated the stamp; commits below this floor
         // owe no format read.
-        crate::catalog::projection::raise_format_floor(&projections, format);
+        crate::catalog::folded_head::raise_format_floor(&folded_head, format);
         let durability = commit::CommitDurability::Paced(Arc::clone(&pacer));
         Ok(Self {
             inner: ReadOnlyCatalog {
@@ -1510,29 +1519,17 @@ impl Catalog {
                     object_store: located,
                     wal_object_store,
                 }),
-                reads: Arc::new(ReadTally::default()),
+                reads: Arc::default(),
                 cache,
                 data_reads: Arc::default(),
-                row_lookups: Arc::new(row_lookup::RowLookupCache::shared()),
-                index_probes: Arc::new(index_probe_cache::IndexProbeCache::shared()),
-                located_rows: Arc::new(revision_memo::RevisionMemo::shared(
-                    LOCATED_MEMO_BYTES,
-                    MEMO_ENTRIES,
-                )),
-                positioned_files: Arc::new(revision_memo::RevisionMemo::shared(
-                    POSITIONED_MEMO_BYTES,
-                    MEMO_ENTRIES,
-                )),
-                inlined_file_deletes: Arc::new(revision_memo::RevisionMemo::shared(
-                    LEDGER_MEMO_BYTES,
-                    MEMO_ENTRIES,
-                )),
+                row_lookups: Arc::default(),
+                retained: Arc::default(),
                 commits: Arc::new(commit::Coalescer::new(
-                    Arc::clone(&projections),
+                    Arc::clone(&folded_head),
                     durability,
                     None,
                 )),
-                projections,
+                folded_head,
             },
         })
     }
@@ -1540,6 +1537,7 @@ impl Catalog {
     /// Opens an independent log committer with fixed transaction views.
     /// An unadopted log first opens and closes a writer for adoption.
     async fn open_as_committer(
+        identity: crate::StoreIdentity,
         object_store: Arc<dyn ObjectStore>,
         options: CatalogOptions,
         provider: Arc<dyn crate::CommitLogProvider>,
@@ -1561,8 +1559,11 @@ impl Catalog {
         {
             let (db, session, format) =
                 Box::pin(open_writer_db(Arc::clone(&object_store), &options)).await?;
-            let store =
-                provider.holding(db.clone(), session, catalog_hooks(&object_store, &options));
+            let store = provider.holding(
+                db.clone(),
+                session,
+                catalog_hooks(identity, &object_store, &options),
+            );
             let adopted = commit::adopt_commit_log(store.as_ref(), &db, format).await;
             store.close().await?;
             adopted?;
@@ -1586,7 +1587,7 @@ impl Catalog {
         let store = provider.following(
             Arc::clone(&reader),
             session,
-            catalog_hooks(&object_store, &options),
+            catalog_hooks(identity, &object_store, &options),
         );
         let log = LogCommitter {
             store,
@@ -1601,7 +1602,7 @@ impl Catalog {
                 .ok_or_else(|| Error::Corruption("committer has no fixed reader factory".into()))?,
         });
         inner.commits = Arc::new(commit::Coalescer::new(
-            Arc::clone(&inner.projections),
+            Arc::clone(&inner.folded_head),
             commit::CommitDurability::OnFlushInterval,
             Some(log),
         ));
@@ -1623,7 +1624,11 @@ impl Catalog {
         object_store: &Arc<dyn ObjectStore>,
         options: &CatalogOptions,
     ) -> crate::CatalogHooks {
-        catalog_hooks(object_store, options)
+        catalog_hooks(
+            crate::StoreIdentity::of(object_store),
+            object_store,
+            options,
+        )
     }
 
     /// Commits `writes` as one snapshot-preserving batch: the head keeps its
@@ -1657,7 +1662,7 @@ impl Catalog {
         let counters = self.cache_counters();
         commit::submit_snapshot_preserving(
             &self.store,
-            &self.projections,
+            &self.folded_head,
             &counters,
             self.commits(),
             commit::SnapshotPreservingOptions { await_durable },
@@ -1809,7 +1814,7 @@ impl Catalog {
                 .cache_identity(options.cache_identity)
                 .cache_size(options.cache_size)
                 .cache_memory(options.cache_memory)
-                .cache_auxiliary_percent(options.cache_auxiliary_percent)
+                .cache_parquet_percent(options.cache_parquet_percent)
                 .cache_puts(options.cache_puts)
                 .cache_compaction_puts(options.cache_compaction_puts)
                 .external_compaction(external_compaction(&options))
@@ -1840,8 +1845,8 @@ impl Catalog {
             "opened catalog read-only"
         );
         warn_if_slow_open_without_cache(&options, elapsed);
-        let projections = Arc::new(std::sync::RwLock::new(ProjectionCache::empty()));
-        crate::catalog::projection::raise_format_floor(&projections, format);
+        let folded_head = Arc::new(std::sync::RwLock::new(FoldedHeadState::empty()));
+        crate::catalog::folded_head::raise_format_floor(&folded_head, format);
         Ok(ReadOnlyCatalog {
             pinned: None,
             reader_scopes: Some(reader_scopes),
@@ -1852,29 +1857,17 @@ impl Catalog {
                 object_store: located,
                 wal_object_store,
             }),
-            reads: Arc::new(ReadTally::default()),
+            reads: Arc::default(),
             cache,
             data_reads: Arc::default(),
-            row_lookups: Arc::new(row_lookup::RowLookupCache::shared()),
-            index_probes: Arc::new(index_probe_cache::IndexProbeCache::shared()),
-            located_rows: Arc::new(revision_memo::RevisionMemo::shared(
-                LOCATED_MEMO_BYTES,
-                MEMO_ENTRIES,
-            )),
-            positioned_files: Arc::new(revision_memo::RevisionMemo::shared(
-                POSITIONED_MEMO_BYTES,
-                MEMO_ENTRIES,
-            )),
-            inlined_file_deletes: Arc::new(revision_memo::RevisionMemo::shared(
-                LEDGER_MEMO_BYTES,
-                MEMO_ENTRIES,
-            )),
+            row_lookups: Arc::default(),
+            retained: Arc::default(),
             commits: Arc::new(commit::Coalescer::new(
-                Arc::clone(&projections),
+                Arc::clone(&folded_head),
                 commit::CommitDurability::OnFlushInterval,
                 None,
             )),
-            projections,
+            folded_head,
         })
     }
 
@@ -2016,7 +2009,7 @@ impl Catalog {
                 .cache_identity(options.cache_identity)
                 .cache_size(options.cache_size)
                 .cache_memory(options.cache_memory)
-                .cache_auxiliary_percent(options.cache_auxiliary_percent)
+                .cache_parquet_percent(options.cache_parquet_percent)
                 .external_compaction(external_compaction(&options))
         };
 
@@ -2335,7 +2328,7 @@ impl Catalog {
         let report = planner
             .land(
                 &self.store,
-                self.projections(),
+                self.folded_head(),
                 &self.cache_counters(),
                 self.commits(),
             )

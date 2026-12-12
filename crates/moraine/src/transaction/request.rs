@@ -14,7 +14,7 @@ use crate::{
         DeleteFileId, FlushedDataFile, IndexId, InlineChunk, MacroId, MacroImplementationDef,
         MappingId, MergedSource, NameMappingDef, OptionScope, PartitionColumnDef, PathIdentity,
         ReplacedDeleteFile, RewrittenFile, SchemaId, SnapshotId, SortKeyDef, Store, TableId,
-        TagTarget, ViewId, projection::ProjectionCache,
+        TagTarget, ViewId, folded_head::FoldedHeadState,
     },
     transaction::{
         commit::{self, Batch, StageOnto, Staging},
@@ -1257,7 +1257,7 @@ pub(crate) struct RequestMember<'a> {
 impl<'a> RequestMember<'a> {
     pub(crate) fn new(
         request: &'a CommitRequest,
-        counters: Arc<crate::store::cache::CacheCounters>,
+        counters: Arc<crate::cache::CacheCounters>,
         reads: Arc<crate::data_file::DataStoreCounters>,
     ) -> Self {
         Self {
@@ -1298,7 +1298,7 @@ impl StageOnto for RequestMember<'_> {
         &self,
         batch: &mut Batch,
         _db: &Store,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
     ) -> Result<Staging> {
         let head_before = batch.head_before();
         let baseline = self.request.baseline.get();
@@ -1354,7 +1354,7 @@ impl StageOnto for RequestMember<'_> {
                 transaction,
                 observed,
                 result,
-                projections,
+                folded_head,
                 Some(&self.context),
             )
             .await?;

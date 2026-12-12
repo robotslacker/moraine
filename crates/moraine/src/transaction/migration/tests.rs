@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+mod column_major_rekey;
+mod file_bound_backfill;
 mod schema_version_backfill;
 mod tombstone_rewrite;
 
@@ -19,6 +21,30 @@ use crate::{
     },
     transaction::commit::{FORMAT_VERSION, MAX_FORMAT_VERSION, MIN_FORMAT_VERSION},
 };
+
+/// A statistics row as a file-major writer keyed it: the ids in the order
+/// that writer stored them, under the same prefix the column-major order
+/// uses. Every store below the rekey holds them this way.
+fn file_major_stats_key(
+    table_id: u64,
+    data_file_id: u64,
+    column_id: u64,
+    end_snapshot: Option<u64>,
+) -> Vec<u8> {
+    use crate::store::key::{EntityKind, current_entity_kind_prefix, history_entity_kind_prefix};
+
+    let mut key = match end_snapshot {
+        Some(_) => history_entity_kind_prefix(EntityKind::FileColumnStats),
+        None => current_entity_kind_prefix(EntityKind::FileColumnStats),
+    };
+    for id in [table_id, data_file_id, column_id] {
+        key.extend_from_slice(&id.to_be_bytes());
+    }
+    if let Some(end_snapshot) = end_snapshot {
+        key.extend_from_slice(&end_snapshot.to_be_bytes());
+    }
+    key
+}
 
 /// The format the rewriting synthetic unit lands on: the newest this binary
 /// reads, so a store it migrated still attaches.
@@ -433,10 +459,10 @@ fn the_registry_and_the_readable_floor_agree() {
         );
     }
 
-    let expected_floor = inline_tombstones::MIGRATION.to_format;
+    let expected_floor = column_major_stats::MIGRATION.to_format;
     assert_eq!(
         MIN_FORMAT_VERSION, expected_floor,
-        "the floor must include the tombstone rewrite; older name layouts retain scan compatibility"
+        "the floor must include the statistics rekey; a lower store's keys read as another order"
     );
 }
 

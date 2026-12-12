@@ -590,11 +590,11 @@ pub struct MoraineCacheStatus {
     /// Configured disk capacity when `has_block_disk` is true.
     pub block_disk_capacity_bytes: u64,
     /// Memory reserved for parsed Parquet metadata.
-    pub auxiliary_metadata_capacity_bytes: u64,
+    pub parquet_metadata_capacity_bytes: u64,
     /// Memory currently occupied by parsed Parquet metadata.
-    pub auxiliary_metadata_occupancy_bytes: u64,
+    pub parquet_metadata_occupancy_bytes: u64,
     /// Parsed Parquet metadata entries evicted from memory.
-    pub auxiliary_metadata_evictions: u64,
+    pub parquet_metadata_evictions: u64,
 }
 
 /// Logical memory attributed to one catalog and the process-shared caches.
@@ -610,7 +610,7 @@ pub struct MoraineMemoryTally {
     /// Process-wide SlateDB data-block cache occupancy.
     pub cache_block_bytes: u64,
     /// Process-wide parsed Parquet metadata occupancy.
-    pub auxiliary_metadata_bytes: u64,
+    pub parquet_metadata_bytes: u64,
     /// Equality-index entries derived by the last commit.
     pub last_commit_index_entries: u64,
     /// Encoded bytes in the last commit's batch.
@@ -1012,6 +1012,73 @@ pub unsafe extern "C" fn moraine_catalog_cache_tally_tiers(
     catch_unwind(AssertUnwindSafe(attempt)).unwrap_or(codes::INTERNAL)
 }
 
+/// Table-scoped metadata scans that replayed a decoded file list the
+/// catalog cache held, those that walked the store instead, and the data
+/// files a pushed-down range excluded before a scan read them, summed
+/// over scans.
+/// Process-wide; [`moraine_catalog_cache_tally_file_lists`] narrows to
+/// one attach.
+///
+/// # Safety
+///
+/// Every out-pointer must be valid and writable for the duration of the
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_cache_tally_file_lists(
+    out_hits: *mut u64,
+    out_misses: *mut u64,
+    out_files_admitted: *mut u64,
+) -> i32 {
+    let attempt = || {
+        if out_hits.is_null() || out_misses.is_null() || out_files_admitted.is_null() {
+            return codes::INVALID_ARGUMENT;
+        }
+        let tally = moraine::cache_tally();
+        // SAFETY: checked non-null above; caller contract for validity.
+        unsafe {
+            *out_hits = tally.file_list_hits;
+            *out_misses = tally.file_list_misses;
+            *out_files_admitted = tally.files_admitted;
+        }
+        codes::OK
+    };
+    catch_unwind(AssertUnwindSafe(attempt)).unwrap_or(codes::INTERNAL)
+}
+
+/// As [`moraine_cache_tally_file_lists`], for one attach.
+///
+/// # Safety
+///
+/// `handle` must be a live catalog handle and every out-pointer valid and
+/// writable for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_catalog_cache_tally_file_lists(
+    handle: *mut MoraineCatalogHandle,
+    out_hits: *mut u64,
+    out_misses: *mut u64,
+    out_files_admitted: *mut u64,
+) -> i32 {
+    let attempt = || {
+        if handle.is_null()
+            || out_hits.is_null()
+            || out_misses.is_null()
+            || out_files_admitted.is_null()
+        {
+            return codes::INVALID_ARGUMENT;
+        }
+        // SAFETY: caller contract for `handle`.
+        let tally = unsafe { &*handle }.catalog.reads().cache_tally();
+        // SAFETY: checked non-null above; caller contract for validity.
+        unsafe {
+            *out_hits = tally.file_list_hits;
+            *out_misses = tally.file_list_misses;
+            *out_files_admitted = tally.files_admitted;
+        }
+        codes::OK
+    };
+    catch_unwind(AssertUnwindSafe(attempt)).unwrap_or(codes::INTERNAL)
+}
+
 /// The counts [`moraine_cache_tally`] reports, narrowed to what the
 /// catalog `handle` names has spent since it attached.
 ///
@@ -1077,9 +1144,9 @@ pub unsafe extern "C" fn moraine_cache_status(out_status: *mut MoraineCacheStatu
                 block_evictions: status.block_evictions,
                 has_block_disk: status.block_disk_capacity_bytes.is_some(),
                 block_disk_capacity_bytes: status.block_disk_capacity_bytes.unwrap_or_default(),
-                auxiliary_metadata_capacity_bytes: status.auxiliary_metadata_capacity_bytes,
-                auxiliary_metadata_occupancy_bytes: status.auxiliary_metadata_occupancy_bytes,
-                auxiliary_metadata_evictions: status.auxiliary_metadata_evictions,
+                parquet_metadata_capacity_bytes: status.parquet_metadata_capacity_bytes,
+                parquet_metadata_occupancy_bytes: status.parquet_metadata_occupancy_bytes,
+                parquet_metadata_evictions: status.parquet_metadata_evictions,
             };
         }
         codes::OK
@@ -1139,7 +1206,7 @@ pub unsafe extern "C" fn moraine_catalog_memory_tally(
                 projection_bytes: tally.projection_bytes,
                 cache_metadata_bytes: tally.cache_metadata_bytes,
                 cache_block_bytes: tally.cache_block_bytes,
-                auxiliary_metadata_bytes: tally.auxiliary_metadata_bytes,
+                parquet_metadata_bytes: tally.parquet_metadata_bytes,
                 last_commit_index_entries: tally.last_commit_index_entries,
                 last_commit_staged_bytes: tally.last_commit_staged_bytes,
             };
@@ -1267,7 +1334,7 @@ fn parse_subspace(name: &str) -> Result<moraine::SubspaceName, AbiError> {
 }
 
 /// The subspaces a merge target may name.
-pub(super) const KNOWN_SUBSPACES: [moraine::SubspaceName; 11] = [
+pub(super) const KNOWN_SUBSPACES: [moraine::SubspaceName; 13] = [
     moraine::SubspaceName::System,
     moraine::SubspaceName::Snapshot,
     moraine::SubspaceName::Current,
@@ -1279,6 +1346,8 @@ pub(super) const KNOWN_SUBSPACES: [moraine::SubspaceName; 11] = [
     moraine::SubspaceName::Name,
     moraine::SubspaceName::DeleteTarget,
     moraine::SubspaceName::OrphanDeletion,
+    moraine::SubspaceName::FileBound,
+    moraine::SubspaceName::Rekey,
 ];
 
 /// Deletes published row summaries whose data file is gone, reporting what

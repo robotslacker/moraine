@@ -303,6 +303,7 @@
 
 mod background;
 pub use background::{BackgroundRequest, BackgroundWork, Foreground, ForegroundGuard};
+mod cache;
 mod catalog;
 mod commit_log;
 mod data_file;
@@ -320,6 +321,10 @@ pub use memory::{
 };
 mod transaction;
 
+pub use cache::{
+    CacheStatus, CacheTally, MemoryTally, ObjectStoreTally, RowSummaryOccupancy, cache_status,
+    cache_tally,
+};
 pub use catalog::{
     BuildStep, CATALOG_VERSION, Catalog, CatalogCursor, CatalogOptions, CatalogSnapshot,
     CensusRequest, ColumnAlteration, ColumnDef, ColumnId, ColumnInfo, ColumnOrder, ColumnStats,
@@ -342,7 +347,8 @@ pub use catalog::{
 };
 pub use commit_log::{
     CatalogHooks, CommitLogProvider, CommitStore, Inspect, ReaderSession, SlotAdoption, SlotCommit,
-    SlotEnvelope, SlotOffer, SlotWrite, TakeStore, WriterSession, register_commit_log,
+    SlotEnvelope, SlotOffer, SlotWrite, StoreIdentity, TakeStore, WriterSession,
+    register_commit_log,
 };
 pub use data_file::{DataStore, SidecarSweep, SidecarTally, sidecar_tally};
 pub use error::{Error, Result};
@@ -358,10 +364,6 @@ pub use store::cache_identity::CacheIdentity;
 #[doc(hidden)]
 pub mod fuzz;
 pub use store::{
-    cache::{
-        CacheStatus, CacheTally, MemoryTally, ObjectStoreTally, RowSummaryOccupancy, cache_status,
-        cache_tally,
-    },
     index_encoding::{Direction, IndexKeyValue, IntWidth, NullOrder},
     wal_store::WalStore,
 };

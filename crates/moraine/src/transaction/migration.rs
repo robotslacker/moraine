@@ -14,7 +14,10 @@ use tracing::info;
 
 use super::session::CommitSession;
 
+mod column_major_stats;
 mod delete_targets;
+mod file_bounds;
+mod file_major;
 mod inline_tombstones;
 mod names;
 mod orphan_deletion;
@@ -71,6 +74,8 @@ pub(crate) const MIGRATIONS: &[MigrationUnit] = &[
     delete_targets::MIGRATION,
     orphan_deletion::MIGRATION,
     schema_versions::MIGRATION,
+    file_bounds::MIGRATION,
+    column_major_stats::MIGRATION,
 ];
 
 /// What one raise call did.
@@ -298,7 +303,7 @@ async fn land(
     let value = value.unwrap_or_default();
     staged.add(key.len(), value.len());
     session.put(key, value)?;
-    let projections = std::sync::RwLock::default();
+    let folded_head = std::sync::RwLock::default();
     commit::commit_batch(
         std::sync::Arc::new(session),
         commit::HeadTransition {
@@ -308,7 +313,7 @@ async fn land(
         &[],
         staged,
         commit::Landing {
-            projections: &projections,
+            folded_head: &folded_head,
             log,
         },
         &CommitDurability::OnFlushInterval,
@@ -512,6 +517,9 @@ pub(crate) async fn run(
 
 #[cfg(any(test, feature = "fault-injection"))]
 pub(crate) mod synthetic;
+
+#[cfg(test)]
+pub(crate) mod legacy;
 
 #[cfg(test)]
 mod tests;

@@ -16,8 +16,13 @@ use crate::{
 };
 
 mod delete_targets;
+mod file_bounds;
 mod names;
 pub(crate) use delete_targets::delete_target_prefix;
+pub(crate) use file_bounds::{
+    FileBoundKind, file_bound_column_prefix, file_bound_file_id, file_bound_suffix,
+    file_bound_unkeyed_key, file_bound_unkeyed_prefix,
+};
 pub(crate) use names::{NameKey, NameKind, name_prefix};
 
 /// Length in bytes of the encoded subspace prefix — one discriminant
@@ -82,6 +87,73 @@ pub(crate) enum Key {
         /// Canonical object path, or empty for the presence marker.
         path: String,
     },
+    /// One data file's lowest or highest value of one column, in canonical
+    /// order. A scan excludes files by these; the value is empty.
+    FileBound(FileBoundKey),
+    /// A row a migration is moving to a new key order, held under its new
+    /// key while its old one still stands. Empty outside a migration.
+    Rekey(RekeyKey),
+}
+
+/// A row staged under the key it is moving to, apart from both the range it
+/// came from and the range it is going to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+pub(crate) enum RekeyKey {
+    /// A live row's copy, under its new entity key.
+    Current(EntityKey),
+    /// An ended row's copy, under its new history key.
+    History(HistoryKey),
+}
+
+/// A per-file column bound, keyed so that one column's entries sort by the
+/// bound itself. The two kinds order a column's files by their lowest and
+/// by their highest value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+pub(crate) enum FileBoundKey {
+    /// The file's lowest value of the column.
+    Low {
+        /// Owning table.
+        table_id: u64,
+        /// The column the bound describes.
+        column_id: u64,
+        /// The bound, canonically encoded.
+        bound: CanonicalKey,
+        /// The file the bound belongs to.
+        data_file_id: u64,
+    },
+    /// The file's highest value of the column.
+    High {
+        /// Owning table.
+        table_id: u64,
+        /// The column the bound describes.
+        column_id: u64,
+        /// The bound, canonically encoded.
+        bound: CanonicalKey,
+        /// The file the bound belongs to.
+        data_file_id: u64,
+    },
+    /// A file whose bound of one side has no canonical encoding, so a scan
+    /// reading the files a predicate admits reads this one too. Appended
+    /// last: the discriminant is part of every standing key's bytes.
+    Unkeyed {
+        /// Owning table.
+        table_id: u64,
+        /// The column the absent bound belongs to.
+        column_id: u64,
+        /// The side with no keyable bound.
+        side: UnkeyedSide,
+        /// The file the absent bound belongs to.
+        data_file_id: u64,
+    },
+}
+
+/// The side of a column's range a file records no keyable bound for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+pub(crate) enum UnkeyedSide {
+    /// No keyable lowest value.
+    Low,
+    /// No keyable highest value.
+    High,
 }
 
 /// An equality-index entry key. The unique kind keys on the value alone,
@@ -191,14 +263,15 @@ pub(crate) enum EntityKey {
         /// Global file id.
         delete_file_id: u64,
     },
-    /// `ducklake_file_column_stats`, keyed file-major.
+    /// `ducklake_file_column_stats`, keyed column-major: one column's files
+    /// are one contiguous range for a scan reading only the columns it names.
     FileColumnStats {
         /// Owning table.
         table_id: u64,
-        /// Data file the stats describe.
-        data_file_id: u64,
         /// Column the stats describe.
         column_id: u64,
+        /// Data file the stats describe.
+        data_file_id: u64,
     },
     /// `ducklake_table_stats`.
     TableStats {
@@ -269,6 +342,16 @@ impl EntityKey {
                 | Self::Tag { .. }
                 | Self::Mapping { .. }
         )
+    }
+
+    /// The data file this record describes, for the kinds keyed by one.
+    pub(crate) const fn data_file(self) -> Option<u64> {
+        match self {
+            Self::File { data_file_id, .. } | Self::FileColumnStats { data_file_id, .. } => {
+                Some(data_file_id)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -564,12 +647,16 @@ pub(crate) enum Subspace {
     DeleteTarget,
     /// Permanent orphan-deletion reservations.
     OrphanDeletion,
+    /// Per-file column bounds.
+    FileBound,
+    /// Rows a migration is moving to a new key order.
+    Rekey,
 }
 
 impl Subspace {
     /// Every subspace, in discriminant order. A census walks this, so a
     /// subspace added to [`Key`] and left out here goes unreported.
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::System,
         Self::Snapshot,
         Self::Current,
@@ -581,6 +668,8 @@ impl Subspace {
         Self::Name,
         Self::DeleteTarget,
         Self::OrphanDeletion,
+        Self::FileBound,
+        Self::Rekey,
     ];
 
     /// The subspace whose keys carry exactly `prefix`, or `None` for a
@@ -624,6 +713,13 @@ impl Subspace {
                 parent: 0,
                 name: String::new(),
                 entity_id: 0,
+            }),
+            Self::Rekey => Key::Rekey(RekeyKey::Current(EntityKey::Schema { schema_id: 0 })),
+            Self::FileBound => Key::FileBound(FileBoundKey::Low {
+                table_id: 0,
+                column_id: 0,
+                bound: CanonicalKey::empty(),
+                data_file_id: 0,
             }),
         }
     }
@@ -1166,6 +1262,40 @@ pub(crate) fn subspace_prefix(subspace: Subspace) -> Vec<u8> {
     prefix_of(&subspace.sample(), TAG_PREFIX_LEN)
 }
 
+/// The segment `key` belongs to: the leading subspace prefix the store's
+/// extractor derives. An empty key has no segment.
+pub(crate) fn segment_prefix_of(key: &[u8]) -> &[u8] {
+    &key[..TAG_PREFIX_LEN.min(key.len())]
+}
+
+/// The half-open key range of everything under `prefix`. The end is the
+/// first key past the prefix, or unbounded when the prefix is all `0xff`
+/// and no such key exists; an empty prefix covers the whole keyspace.
+pub(crate) fn prefix_range(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    if prefix.is_empty() {
+        return (Bound::Unbounded, Bound::Unbounded);
+    }
+
+    let end = match prefix_successor(prefix) {
+        Some(end) => Bound::Excluded(end),
+        None => Bound::Unbounded,
+    };
+    (Bound::Included(prefix.to_vec()), end)
+}
+
+/// The shortest key ordered after every key under `prefix`, or `None` when
+/// `prefix` is all `0xff`.
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut successor = prefix.to_vec();
+    while let Some(last) = successor.pop() {
+        if last != u8::MAX {
+            successor.push(last + 1);
+            return Some(successor);
+        }
+    }
+    None
+}
+
 /// Byte prefix of every live key of `kind` scoped to `table_id`.
 pub(crate) fn current_table_prefix(kind: TableScopedKind, table_id: u64) -> Vec<u8> {
     prefix_of(
@@ -1179,6 +1309,33 @@ pub(crate) fn history_table_prefix(kind: TableScopedKind, table_id: u64) -> Vec<
     prefix_of(
         &Key::history(kind.sample(table_id), 0),
         HISTORY_KIND_PREFIX_LEN + size_of::<u64>(),
+    )
+}
+
+/// Byte prefix of every live statistics key of one column of `table_id`.
+pub(crate) fn current_stats_column_prefix(table_id: u64, column_id: u64) -> Vec<u8> {
+    prefix_of(
+        &Key::current(EntityKey::FileColumnStats {
+            table_id,
+            column_id,
+            data_file_id: 0,
+        }),
+        CUR_KIND_PREFIX_LEN + 2 * size_of::<u64>(),
+    )
+}
+
+/// Byte prefix of every ended statistics key of one column of `table_id`.
+pub(crate) fn history_stats_column_prefix(table_id: u64, column_id: u64) -> Vec<u8> {
+    prefix_of(
+        &Key::history(
+            EntityKey::FileColumnStats {
+                table_id,
+                column_id,
+                data_file_id: 0,
+            },
+            0,
+        ),
+        HISTORY_KIND_PREFIX_LEN + 2 * size_of::<u64>(),
     )
 }
 
@@ -2248,6 +2405,21 @@ mod tests {
             let position = index.index(bytes.len());
             bytes[position] = byte;
             let _ = Key::decode(&bytes);
+        }
+    }
+
+    proptest! {
+        /// A key is inside `prefix_range(prefix)` exactly when it starts
+        /// with the prefix.
+        #[test]
+        fn prefix_range_admits_exactly_the_prefixs_keys(
+            prefix in proptest::collection::vec(any::<u8>(), 0..6),
+            key in proptest::collection::vec(any::<u8>(), 0..10),
+        ) {
+            use std::ops::RangeBounds;
+
+            let range = prefix_range(&prefix);
+            prop_assert_eq!(range.contains(&key), key.starts_with(&prefix));
         }
     }
 

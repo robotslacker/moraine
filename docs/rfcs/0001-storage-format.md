@@ -31,7 +31,9 @@ convention and opaque to SlateDB.
 | `changelog` | The `current` keys each recent commit wrote | Sliding window of 64 commits |
 | `name` | Exact names of current schemas and tables | Atomic with their entities |
 | `delete_target` | Current delete files by target data file | Atomic with their delete records |
+| `file_bound` | One data file's lowest and highest value of a column, in canonical order, or that it has neither | Live-only, insert and delete. Every live file of an encodable column carries one key per side |
 | `orphan_deletion` | Paths durably reserved for deletion | Permanent publication fence |
+| `rekey` | Rows a migration is moving to a new key order | Empty except during one |
 
 The `Key` enum in `crates/moraine/src/store/key.rs` declares the subspaces in
 this order, and `SubspaceName` reports them in the census and compaction
@@ -97,7 +99,7 @@ appended. Unversioned kinds are overwritten in place and never enter
 | `DeleteFile` | `table_id, delete_file_id` | `ducklake_delete_file` | yes | |
 | `Index` | `table_id, index_id` | none, a moraine index definition | yes | |
 | `Mapping` | `table_id, mapping_id` | `ducklake_column_mapping` | no, written once and never overwritten | `ducklake_name_mapping` |
-| `FileColumnStats` | `table_id, data_file_id, column_id` | `ducklake_file_column_stats` | no | variant stats |
+| `FileColumnStats` | `table_id, column_id, data_file_id` | `ducklake_file_column_stats` | no | variant stats |
 | `TableStats` | `table_id` | `ducklake_table_stats` | no | absent for a table a release before the typed route created and never wrote; a commit reads the absence as zero |
 | `TableColumnStats` | `table_id, column_id` | `ducklake_table_column_stats` | no | |
 | `Tag` | `object_id` | `ducklake_tag`, one container per tagged object | no, each entry carries its own begin and end | all of the object's tag rows |
@@ -114,7 +116,11 @@ parent record. A child table with no independent lifecycle embeds in the
 parent's value. A table gets its own kind when its rows have their own
 begin and end. Per-table kinds are keyed `table_id` first, so everything
 about one table is one contiguous range per subspace. `FileColumnStats` is
-file-major so one file's columns sit together.
+column-major: one column's files sit together, so a scan reading the columns
+its filters name seeks to each of them rather than passing every row of every
+other column, and a list held per column is that column's whole contiguous
+range. Nothing reads one file's columns as a range; the readers that want a
+file's statistics hold them in a map they fill from a scan of either shape.
 
 `current` also holds `GcFile { data_file_id }`, the
 `ducklake_files_scheduled_for_deletion` row keyed by the scheduled file's id.
@@ -135,6 +141,8 @@ It has no lifecycle and no `history` mirror.
 | `index` | `Unique { index_id, key }` or `Multi { index_id, key, row_id }` | Equality-index entries. A unique entry's value is the holding row id. A multi entry's value is empty |
 | `name` | `kind, parent, name, entity_id` | Empty value. `kind` 0 is a schema with `parent` 0. `kind` 1 is a table with `parent` its schema id |
 | `delete_target` | `table_id, data_file_id, delete_file_id` | Empty value. A `(table_id, data_file_id)` prefix lists the current delete files targeting one data file |
+| `bound/low`, `bound/high` | `table_id, column_id, canon(bound), data_file_id` | Empty value. One data file's lowest and highest value of one column, in canonical order, for the pruning of [the read path](0007-read-path-and-caching.md) |
+| `bound/unkeyed` | `table_id, column_id, side, data_file_id` | Empty value. One data file that has no keyable bound of `side` on one column, so a selecting scan reads it rather than passing over it |
 | `orphan_deletion` | `path` | Empty value. Reserves an object identity permanently; the empty path marks that reservations exist |
 
 From format 14, every schema change in a surviving snapshot has a dedicated
@@ -149,10 +157,44 @@ snapshot has expired. It processes snapshots in key order, at most 256 per
 step, stopping after a snapshot when staged writes reach 1 MiB. Each step
 commits its keys and last snapshot key together. The format advances only
 after the whole scan finishes, so an interrupted migration resumes safely.
-New catalogs bootstrap at format 14. Existing catalogs use
+Format 15 adds the `bound/low`, `bound/high` and `bound/unkeyed` subspaces,
+and its `14 → 15` migration derives their keys from every standing
+`current/file_column_stats` row, at most 256 rows per step and stopping at
+1 MiB of staged writes. A store below it writes no bound keys at all, since an
+older writer would leave an entry standing for a bound it had replaced. The
+migration keys every row of an encodable column, the ones with no ordered
+bound included, which is what makes the entries total; the accepted format is
+16, so no reader ever sees a partial index and none carries a second way to
+read one. It runs below format 16, so it reads each source key's ids in the
+file-major order that store holds them in, not the order the current decoder
+assumes.
+
+Format 16 moves `file_column_stats` from file-major to column-major. Both
+orders are the same three trailing ids, so a key carries no record of which
+order wrote it: an old key read as a new one yields a swapped pair rather
+than an error, and a rewritten row is indistinguishable from an unrewritten
+one. A rewrite in place would therefore re-read its own output — file 1 of
+column 7 moves from `(1, 7)` to `(7, 1)`, ahead of the cursor that wrote it —
+and swap it back.
+
+The `15 → 16` migration moves the rows through the `rekey` subspace instead,
+in three phases: it copies every standing row of the kind, current and ended
+alike, to `rekey` under its new key; it deletes the kind's old range once
+every row is copied; and it moves the copies into the empty range. Each phase
+reads a range nothing it writes falls in, each runs at most 256 rows per step
+and stops at 1 MiB of staged writes, and the cursor carries the phase, so an
+interrupted migration resumes in the phase it left. The deleting phase keeps
+no cursor of its own: each batch starts at the beginning of the range, since
+what an earlier batch deleted is gone from it and a current row's key bounds
+no ended row's, which carries one id more. The cost is one extra
+write per row and, until the second phase, a second copy of the kind. A
+reader cannot meet any of it: the marker a migration in flight carries
+refuses every read.
+
+New catalogs bootstrap at the newest format. Existing catalogs use
 `Catalog::migrate` or `moraine_migrate('<path>')` explicitly; ordinary opens,
-including read-only opens, retain the legacy path until then. Older binaries
-whose maximum format is 13 refuse migrated catalogs.
+including read-only opens, retain the legacy path until then. A binary whose
+maximum format predates a migrated catalog refuses it.
 
 The `name` and `delete_target` subspaces are directories over `current`. The
 commit that changes a current schema, table, or delete file deletes the old
@@ -160,6 +202,47 @@ directory entry and inserts the new one in the same batch. An ended entity
 has no entry. A lookup resolves the entry, then point-reads and validates the
 current record. An exact-name lookup chooses the greatest matching
 `entity_id`.
+
+The `file_bound` subspace is a derived index over `current/file_column_stats`,
+written and retired by the commits that write those rows and read only as
+bytes. `table_id` and `column_id` lead, so one column's entries are one
+contiguous range to seek into and one range to drop when its table or column
+goes, and the bound rides as a `CanonicalKey` followed by `data_file_id`, the
+`index/multi` shape. Two kinds rather than one ordering, so that either end
+of a predicate is one contiguous range to seek rather than a walk of the
+column's whole range: the files that can match `column <= upper` are those
+whose minimum does not exceed it, a prefix of `bound/low`, and the files that
+can match `column >= lower` are those whose maximum reaches it, a suffix of
+`bound/high`.
+
+A scan reads the range that answers its predicate, not the range that answers
+its complement. Both are available — the files that cannot match `column <=
+upper` are the remaining suffix of `bound/low` — but the two differ in size by
+the selectivity of the predicate, in opposite directions. A point predicate on
+a clustered column names a handful of files and rules out every other, so
+reading the complement costs one entry per file in the table while reading the
+predicate's own range costs one per surviving file. The better the filter, the
+worse the complement, which is the wrong way round.
+
+Reading the predicate's range requires knowing that a file absent from it is
+genuinely ruled out rather than merely unrecorded, so a column that keys any
+file must key every one of them. `bound/unkeyed` carries the files whose bound
+of a side cannot be encoded — an absent or unparseable statistic, a truncated
+highest value, a float not ruled free of NaN — and a selecting scan reads that
+range in full beside the one its predicate names. A column whose *type* has no
+encoding keys nothing at all and is passed over rather than read as a column
+no file can match, which would skip every file; it could not prune before
+either, so nothing is lost. Totality is therefore a property of the column
+type alone, which the reader already checks before trusting an entry's
+order.
+
+A file contributes two keys per column of an encodable type, so a file in a
+105-column table writes 210 of them beside its 105 statistics rows; the keys
+are small and their values empty, so the cost is SST bytes and compaction
+rather than commit latency, and it falls on every registration whether or not
+a query ever prunes on the column.
+Narrowing what is indexed, by table option or by the columns a sort order
+names, is the lever if that cost outweighs the pruning.
 
 ### Snapshot batch provenance
 
@@ -378,6 +461,28 @@ deployment drains readers across the flip or accepts the unavailability.
 - A migration interrupted after start, after any step, and before and after
   finish resumes to a coherent store, and a reader with the marker present gets
   `Error::Migration`.
+- A bound's statistics string, written the way DuckLake writes it, encodes to
+  bytes that order as its column type orders, per encodable type, and a bound
+  that is absent, unparseable at its type, non-finite, or on a floating column
+  not ruled free of NaN keys `bound/unkeyed` instead of an ordered entry.
+- Every live data file of a column whose type has an encoding carries exactly
+  one key per side, ordered or unkeyed, after registration, after a statistics
+  rewrite, after snapshot expiry, and after maintenance, for every column the
+  file was written under. A column whose type has no encoding carries none.
+- A file written before one of its table's columns existed carries no key for
+  it, because DuckLake writes it no statistics row to key from. Every row of
+  that file reads the column's `initial_default`, so its bounds on that column
+  are that value twice, and a reader that cannot rule the default out of its
+  range prunes on the column not at all. A column present when the file was
+  written always has a statistics row, an all-NULL column included, so this is
+  the only gap.
+- The `14 → 15` migration keys every standing `file_column_stats` row of a
+  store that predates the subspace, and a store at the previous format version
+  excludes nothing.
+- The `15 → 16` migration moves every standing `file_column_stats` row,
+  current and ended, to its column-major key — an ended row whose ids sort
+  below every current one included — leaves no row under the old order and
+  none in `rekey`, and resumes to the same rows when interrupted.
 
 ## Alternatives
 
@@ -388,3 +493,30 @@ deployment drains readers across the flip or accepts the unavailability.
 - **Version in the key, `(id, begin_snapshot)`, with no split.** Live reads
   become reverse scans, which SlateDB does not offer, and the live load
   still filters ended versions.
+- **One packed bound summary per column, or per chunk of files.** A single
+  value holding every file's range reads in one get and prunes in memory, with
+  no key per file. Concurrent registrations would contend on it: conflicts are
+  detected per key, so two inserts appending to one summary serialize where
+  per-file keys do not.
+- **One bound ordering instead of two.** Half the keys, but one predicate side
+  then walks the column's whole range instead of seeking into it. The walk is
+  still key-only and still cheaper than decoding the statistics, so this is the
+  fallback if the write amplification proves too high.
+- **Counting the keyed files per column instead of keying the unkeyable
+  ones.** A count compared against the table's live file count decides
+  totality in one read, with no key per hole. It needs the live file count
+  maintained too, and leaves correctness resting on two counters agreeing
+  across registration, expiry, and maintenance, where a sentinel key rests on
+  the write that creates it.
+- **A presence tag inside the ordered key instead of its own kind.** One
+  reserved leading byte per bound, as `gluesql_core`'s key codec spends on
+  `VALUE`/`NONE`, would place an unkeyable bound inside the range a side
+  already scans, saving an iterator per side. It cannot be one value: the low
+  side needs an absent bound to sort first and the high side needs it to sort
+  last, so the same fact is written one way under `bound/low` and the opposite
+  under `bound/high`. A write that takes the wrong polarity lands the entry
+  outside the range meant to pick it up, which is the silent row loss the
+  totality invariant exists to prevent, and the key bytes look valid either
+  way. A separate kind has no polarity to get wrong, and the decoder rejects
+  an unkeyed key read as an ordered bound where a tag would yield a plausible
+  value.

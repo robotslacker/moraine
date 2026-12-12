@@ -5,22 +5,15 @@ use crate::{
     store::proto::{DataFileValue, SchemaVersionValue, SnapshotValue},
 };
 
+/// A store as a pre-backfill writer left it: snapshots that name the
+/// tables whose schema changed, the partial schema-version rows that
+/// writer wrote, and files with no floor of their own.
 async fn legacy_store(snapshots: u64) -> Arc<InMemory> {
     let objects = Arc::new(InMemory::new());
     let catalog = Catalog::open(objects.clone(), CatalogOptions::default())
         .await
         .unwrap();
     let write = catalog.begin_write_tx().unwrap();
-    write
-        .put(
-            Key::Sys(SysKey::Format).encode(),
-            value::encode_value(&proto::FormatValue {
-                format_version: 13,
-                writer_version: "legacy".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap();
     for snapshot_id in 1..=snapshots {
         write
             .put(
@@ -30,20 +23,6 @@ async fn legacy_store(snapshots: u64) -> Arc<InMemory> {
                     schema_version: snapshot_id,
                     schema_changed_table_ids: vec![7, 8, 7],
                     ..Default::default()
-                }),
-            )
-            .unwrap();
-    }
-    for (table_id, begin_snapshot) in [(7, 1), (99, 10_000)] {
-        write
-            .put(
-                Key::SchemaVersion {
-                    table_id,
-                    begin_snapshot,
-                }
-                .encode(),
-                value::encode_value(&SchemaVersionValue {
-                    schema_version: 999,
                 }),
             )
             .unwrap();
@@ -67,6 +46,33 @@ async fn legacy_store(snapshots: u64) -> Arc<InMemory> {
     }
     catalog.commit_write_tx(write).await.unwrap();
     catalog.close().await.unwrap();
+    legacy::stamp(objects.clone(), &CatalogOptions::default(), 13)
+        .await
+        .unwrap();
+
+    let db = open_migrator(&objects).await;
+    let tx = db.begin(IsolationLevel::Snapshot).unwrap();
+    for (table_id, begin_snapshot) in [(7, 1), (99, 10_000)] {
+        tx.put(
+            Key::SchemaVersion {
+                table_id,
+                begin_snapshot,
+            }
+            .encode(),
+            value::encode_value(&SchemaVersionValue {
+                schema_version: 999,
+            }),
+        )
+        .unwrap();
+    }
+    tx.commit()
+        .await
+        .unwrap()
+        .unwrap()
+        .await_durable()
+        .await
+        .unwrap();
+    db.close().await.unwrap();
     objects
 }
 
@@ -92,7 +98,7 @@ async fn assert_backfilled(objects: &Arc<InMemory>, snapshots: u64) {
         .unwrap();
     let read = catalog.begin_read().await.unwrap();
     let format = read::read_format(read.handle()).await.unwrap().unwrap();
-    assert_eq!(format.format_version, 14);
+    assert_eq!(format.format_version, MAX_FORMAT_VERSION);
     let records = read::scan_schema_versions(read.handle()).await.unwrap();
     assert_eq!(records.len() as u64, snapshots * 2 + 1);
     assert!(records.contains(&(7, 1, 999)));
@@ -114,15 +120,6 @@ async fn assert_backfilled(objects: &Arc<InMemory>, snapshots: u64) {
 #[tokio::test]
 async fn schema_version_backfill_preserves_legacy_rows_and_file_floors() {
     let objects = legacy_store(513).await;
-    let catalog = Catalog::open_read_only(objects.clone(), CatalogOptions::default())
-        .await
-        .unwrap();
-    let before = rows(&catalog).await;
-    assert_eq!(
-        before,
-        ffi_support::dump_schema_versions(&catalog).await.unwrap()
-    );
-    catalog.close().await.unwrap();
     assert_eq!(durable_state(&objects).await, (13, None));
 
     let report = Catalog::migrate(
@@ -132,14 +129,19 @@ async fn schema_version_backfill_preserves_legacy_rows_and_file_floors() {
     )
     .await
     .unwrap();
-    assert_eq!((report.from_format, report.to_format), (13, 14));
-    assert_eq!(report.units_run, ["backfill-schema-versions"]);
+    assert_eq!(
+        (report.from_format, report.to_format),
+        (13, MAX_FORMAT_VERSION)
+    );
+    assert_eq!(
+        report.units_run,
+        [
+            "backfill-schema-versions",
+            "index-file-column-bounds",
+            "column-major-file-column-stats"
+        ]
+    );
     assert_backfilled(&objects, 513).await;
-    let catalog = Catalog::open_read_only(objects.clone(), CatalogOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(rows(&catalog).await, before);
-    catalog.close().await.unwrap();
     let again = Catalog::migrate(
         objects,
         CatalogOptions::default(),
@@ -147,7 +149,10 @@ async fn schema_version_backfill_preserves_legacy_rows_and_file_floors() {
     )
     .await
     .unwrap();
-    assert_eq!((again.from_format, again.to_format), (14, 14));
+    assert_eq!(
+        (again.from_format, again.to_format),
+        (MAX_FORMAT_VERSION, MAX_FORMAT_VERSION)
+    );
     assert!(again.units_run.is_empty());
 }
 
@@ -196,7 +201,7 @@ async fn schema_version_backfill_resumes_without_publishing_an_incomplete_format
         )
         .await
         .unwrap();
-        assert_eq!(report.to_format, 14);
+        assert_eq!(report.to_format, MAX_FORMAT_VERSION);
         assert_eq!(report.resumed, point != CrashPoint::AfterFinish);
         assert_backfilled(&objects, 257).await;
     }
@@ -205,14 +210,14 @@ async fn schema_version_backfill_resumes_without_publishing_an_incomplete_format
 #[tokio::test]
 async fn schema_version_backfill_cannot_be_skipped_by_an_additive_raise() {
     let objects = legacy_store(1).await;
-    let catalog = Catalog::open(objects, CatalogOptions::default())
-        .await
-        .unwrap();
+    let db = open_migrator(&objects).await;
     for dry_run in [true, false] {
-        let raised = catalog.raise_format(dry_run).await.unwrap();
+        let raised = raise_format(&db, &CommitDurability::OnFlushInterval, dry_run)
+            .await
+            .unwrap();
         assert_eq!((raised.from_format, raised.to_format), (13, 13));
     }
-    catalog.close().await.unwrap();
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

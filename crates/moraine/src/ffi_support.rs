@@ -85,7 +85,7 @@ pub async fn deregister_inline_table_version(
 
     commit::commit_snapshot_preserving(
         &catalog.store(),
-        catalog.projections(),
+        catalog.folded_head(),
         &catalog.cache_counters(),
         catalog.commits(),
         async |attempt| {
@@ -130,7 +130,7 @@ pub async fn head_stamp(catalog: &ReadOnlyCatalog) -> Result<Option<HeadValue>> 
 #[doc(hidden)]
 #[must_use]
 pub fn snapshot_stamp(view: &crate::catalog::CatalogSnapshot) -> HeadValue {
-    crate::catalog::projection::view_head(view)
+    crate::catalog::folded_head::view_head(view)
 }
 
 /// Whether a caller needs ended records as well as current records.
@@ -1376,6 +1376,8 @@ mod tests {
                             max_value: Some("10".into()),
                             contains_nan: None,
                             extra_stats: None,
+                            min_is_exact: None,
+                            max_is_exact: None,
                             variant_stats: Vec::new(),
                         }],
                     },
@@ -1777,7 +1779,7 @@ mod tests {
             };
             commit::commit_snapshot_preserving(
                 &catalog.store(),
-                catalog.projections(),
+                catalog.folded_head(),
                 &catalog.cache_counters(),
                 catalog.commits(),
                 plan,
@@ -2130,6 +2132,8 @@ mod tests {
                                 max_value: Some("9".into()),
                                 contains_nan: None,
                                 extra_stats: None,
+                                min_is_exact: None,
+                                max_is_exact: None,
                                 variant_stats: Vec::new(),
                             }],
                         },

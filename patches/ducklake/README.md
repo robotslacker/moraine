@@ -54,6 +54,17 @@ revision. The build and wire-contract tests validate the resulting pair.
    inlined rows. Upstream: duckdb/ducklake#2028 and #2029; the patch can be
    dropped once a DuckLake release has the fix.
 
+7. `0018-feat-plan-scans-into-tasks.patch` adds two table functions that split
+   the scan of a table into tasks that other connections or processes run, as
+   Iceberg plans a scan into file scan tasks. `ducklake_plan_scan` lists the
+   committed files of a table at a snapshot and packs them into tasks of about
+   `target_split_size` bytes, each file weighing at least `open_file_cost`;
+   every inlined data table is a task of its own. `ducklake_scan_task` scans
+   the rows of one task with the table's own scan, so deletions, column
+   mappings and schema changes apply as in a scan of the whole table. A task
+   whose snapshot no longer has the files it was planned with fails, and is
+   planned again. Only new functions: no existing scan changes.
+
 The series is applied in one `git apply` invocation rather than one per file.
 
 The series is pinned to the explicit DuckLake revision paired with each

@@ -1,0 +1,168 @@
+# name: test/sql/scan_planning.test
+# group: [moraine]
+#
+# ducklake_plan_scan splits the scan of a table at one snapshot into tasks, and
+# the rows of all its tasks, each read by ducklake_scan_task, are the rows of
+# the table at that snapshot: deletions, a renamed column, a column added with
+# a default, and inlined rows included. A task fails once its snapshot no
+# longer has the files it was planned with.
+#
+# Needs the built extension, which `cargo xtask e2e` supplies.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/scan-planning-store' AS lake (DATA_PATH '{TEST_DIR}/scan-planning-data/', DATA_INLINING_ROW_LIMIT 10);
+
+statement ok
+CREATE TABLE lake.t AS SELECT i AS id, 'v' || i AS s FROM range(1000) t(i);
+
+statement ok
+INSERT INTO lake.t SELECT i, 'w' || i FROM range(1000, 2000) t(i);
+
+statement ok
+DELETE FROM lake.t WHERE id % 10 = 3;
+
+statement ok
+ALTER TABLE lake.t RENAME COLUMN s TO label;
+
+statement ok
+ALTER TABLE lake.t ADD COLUMN extra INTEGER DEFAULT 42;
+
+statement ok
+INSERT INTO lake.t SELECT i, 'y' || i, 7 FROM range(5000, 5005) t(i);
+
+statement ok
+CREATE TABLE lake.u (id BIGINT);
+
+statement ok
+SET VARIABLE rest_uri = (SELECT listen_uri FROM ducklake_rest_serve('lake', host := '127.0.0.1'));
+
+statement ok
+ATTACH 'ducklake:rest:' || getvariable('rest_uri') AS remote;
+
+# a file per task, and the inlined rows in a task of their own
+query II
+SELECT kind, count(*) FROM ducklake_plan_scan('remote', 't', target_split_size => 1) GROUP BY ALL ORDER BY ALL
+----
+data	2
+inlined	1
+
+# small files share a task
+query I
+SELECT count(*) FROM ducklake_plan_scan('remote', 't', target_split_size => '128MB', open_file_cost => '4MB') WHERE kind = 'data'
+----
+1
+
+query I
+SELECT count(*) FROM ducklake_plan_scan('lake', 't', target_split_size => 1)
+----
+3
+
+statement ok
+SET VARIABLE task0 = (SELECT task FROM ducklake_plan_scan('remote', 't', target_split_size => 1) WHERE task_id = 0);
+
+statement ok
+SET VARIABLE task1 = (SELECT task FROM ducklake_plan_scan('remote', 't', target_split_size => 1) WHERE task_id = 1);
+
+statement ok
+SET VARIABLE task2 = (SELECT task FROM ducklake_plan_scan('remote', 't', target_split_size => 1) WHERE task_id = 2);
+
+statement ok
+CREATE TEMP TABLE parts AS
+SELECT * FROM ducklake_scan_task('remote', 't', getvariable('task0'))
+UNION ALL SELECT * FROM ducklake_scan_task('remote', 't', getvariable('task1'))
+UNION ALL SELECT * FROM ducklake_scan_task('remote', 't', getvariable('task2'));
+
+query III
+SELECT count(*), count(*) FILTER (WHERE extra = 42), count(*) FILTER (WHERE extra = 7) FROM parts
+----
+1805	1800	5
+
+query I
+SELECT count(*) FROM (SELECT * FROM lake.t EXCEPT ALL SELECT * FROM parts)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM parts EXCEPT ALL SELECT * FROM lake.t)
+----
+0
+
+# a filter prunes within the files of the task, and never reads the other files of the table
+query I
+SELECT (SELECT count(*) FROM ducklake_scan_task('remote', 't', getvariable('task0')) WHERE label LIKE 'w1%')
+     + (SELECT count(*) FROM ducklake_scan_task('remote', 't', getvariable('task1')) WHERE label LIKE 'w1%')
+     + (SELECT count(*) FROM ducklake_scan_task('remote', 't', getvariable('task2')) WHERE label LIKE 'w1%')
+     = (SELECT count(*) FROM lake.t WHERE label LIKE 'w1%')
+----
+true
+
+# count(*) of a task counts the rows of its files, not of the table
+query III
+SELECT (SELECT count(*) FROM ducklake_scan_task('remote', 't', getvariable('task0')))
+     + (SELECT count(*) FROM ducklake_scan_task('remote', 't', getvariable('task1'))),
+       (SELECT count(*) FROM ducklake_scan_task('remote', 't', getvariable('task2'))),
+       (SELECT count(*) FROM ducklake_scan_task('lake', 't', getvariable('task0')))
+     + (SELECT count(*) FROM ducklake_scan_task('lake', 't', getvariable('task1')))
+----
+1800	5	1800
+
+# a task planned over REST reads the same rows over a direct catalog, which splits the inlined rows differently
+query II
+SELECT count(*), count(*) FILTER (WHERE extra = 7) FROM ducklake_scan_task('lake', 't', getvariable('task2'))
+----
+5	5
+
+statement error
+SELECT * FROM ducklake_scan_task('remote', 'u', getvariable('task0'))
+----
+planned for another table
+
+statement error
+SELECT * FROM ducklake_scan_task('remote', 't', {'snapshot_id': 1})
+----
+must not be NULL
+
+statement error
+SELECT * FROM ducklake_scan_task('remote', 't', 42)
+----
+a task that ducklake_plan_scan returned
+
+statement error
+SELECT * FROM ducklake_plan_scan('remote', 't', target_split_size => 0)
+----
+must be larger than 0
+
+# a flush writes the inlined rows to a file visible at the planned snapshot, so the plan is stale
+statement ok
+CALL ducklake_flush_inlined_data('lake');
+
+statement error
+SELECT * FROM ducklake_scan_task('remote', 't', getvariable('task2'))
+----
+is stale
+
+statement error
+SELECT * FROM ducklake_scan_task('remote', 't', getvariable('task0'))
+----
+is stale
+
+statement ok
+SET VARIABLE task_all = (SELECT task FROM ducklake_plan_scan('remote', 't') WHERE kind = 'data');
+
+query I
+SELECT count(*) FROM ducklake_scan_task('remote', 't', getvariable('task_all'))
+----
+1805

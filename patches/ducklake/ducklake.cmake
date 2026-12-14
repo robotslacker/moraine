@@ -38,6 +38,7 @@ else()
             ${CMAKE_CURRENT_LIST_DIR}/0015-feat-record-whether-a-written-file-carries-row-ids.patch
             ${CMAKE_CURRENT_LIST_DIR}/0016-fix-rebind-prepared-statements-after-schema-reload.patch
             ${CMAKE_CURRENT_LIST_DIR}/0017-perf-read-rest-scan-files-before-inlined-rows.patch
+            ${CMAKE_CURRENT_LIST_DIR}/0018-feat-plan-scans-into-tasks.patch
     )
     FetchContent_GetProperties(moraine_patched_ducklake)
     if(NOT moraine_patched_ducklake_POPULATED)

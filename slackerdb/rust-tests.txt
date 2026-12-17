@@ -18,3 +18,5 @@ moraine transaction::commit::tests::an_open_writes_out_what_it_replayed_so_the_n
 moraine transaction::commit::group::tests::a_request_declines_against_an_earlier_member_of_its_batch #615 请求与同批较早成员冲突时拒绝，而不是一起提交
 moraine transaction::commit::snapshot_preserving::tests::a_writer_cannot_overtake_a_snapshot_preserving_commit #609 快照保持型提交（过期）持有 head 时写入者不能抢先
 moraine commit_log::tests::a_handles_own_rows_land_as_snapshot_preserving_slots #609 句柄自己的行也走同一条快照保持型提交路径
+moraine transaction::request::tests::a_rebased_request_registers_its_inlined_table_at_the_sealed_version #667/#669 被 rebase 的请求把内联表登记在提交实际得到的版本（并发建表丢内联行）
+moraine transaction::request::tests::a_request_on_an_unmoved_schema_keeps_its_inline_versions #669 未被 rebase 的请求保持客户端算出的内联版本

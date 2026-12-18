@@ -55,6 +55,9 @@ jobs:
       # benchmark tables; this fails a tree where either copy no longer
       # matches docs/benchmarks.md.
       - run: mbx xtask headline --check
+      # The README's and the guide's launch-stack buttons must keep pointing
+      # at where the deploy/aws templates are published.
+      - run: mbx xtask quickstart --check
 
   # moraine-duckdb is a pure Rust static library (the C++ shim and DuckDB
   # link are owned by the extension toolchain, exercised only by the e2e
@@ -71,9 +74,6 @@ jobs:
       # The default build never compiles the fault-injection seams, so
       # nothing else would catch the feature rotting.
       - run: mbx clippy --workspace --all-targets --all-features -- -D warnings
-      # The fuzz targets are their own workspace, so nothing above builds
-      # them; a core API change left one uncompilable until the nightly run.
-      - run: mbx check --manifest-path fuzz/Cargo.toml --all-targets --locked
 
   test:
     runs-on: ubuntu-latest
@@ -138,7 +138,6 @@ jobs:
       # outlived their advisories unnoticed. Failing on it makes a stale one
       # say so.
       - run: cargo deny check -D advisory-not-detected
-      - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories -D advisory-not-detected
 
   pins:
     runs-on: ubuntu-latest

@@ -35,6 +35,10 @@ use crate::{
     },
 };
 
+/// The first row id DuckLake gives a transaction's uncommitted rows. A
+/// preserved id at or above it was never allocated by a table.
+pub(crate) const TRANSACTION_LOCAL_ROW_ID_FLOOR: u64 = 1_000_000_000_000_000_000;
+
 /// What staging an entry against an index needs to know about it.
 /// An index entry already encoded to its physical key, as a staged build
 /// derives it off the driving task.
@@ -198,6 +202,27 @@ impl Transaction {
     /// The operations recorded so far, in order.
     pub(crate) fn operations(&self) -> &[Operation] {
         &self.ops
+    }
+
+    /// Whether the snapshot this transaction mints takes a new schema
+    /// version.
+    pub(crate) fn changes_schema(&self) -> bool {
+        self.ops.iter().any(Operation::is_schema_changing)
+    }
+
+    /// Moves the inlined data tables this transaction registers, and the
+    /// rows it inlines into them, from the version the client computed, one
+    /// above `client_schema_version`, to `sealed`. Versions at or below the
+    /// client's name committed inlined data tables and stay.
+    pub(crate) fn rebase_inline_versions(&mut self, client_schema_version: u64, sealed: u64) {
+        for op in &mut self.inline_ops {
+            if let InlineStage::Schema { schema_version, .. }
+            | InlineStage::Insert { schema_version, .. } = op
+                && *schema_version > client_schema_version
+            {
+                *schema_version = sealed;
+            }
+        }
     }
 
     /// Records the author, message, and extra information the snapshot
@@ -2534,6 +2559,11 @@ impl Transaction {
     /// [`Self::inline_insert`] with the chunk's rows keeping the dense ids
     /// from `row_id_start`, as rows re-inlined by a rewrite do. The table's
     /// row-id counter moves past them when they lie above it.
+    ///
+    /// # Errors
+    /// As [`Self::inline_insert`], and [`crate::Error::Constraint`] for a
+    /// start at or above 10^18, where DuckLake numbers a transaction's
+    /// uncommitted rows.
     pub fn inline_insert_at(
         &mut self,
         table: TableId,
@@ -2553,6 +2583,14 @@ impl Transaction {
         if chunk.row_count == 0 {
             return Err(Error::Constraint(format!(
                 "inline_insert on table {table} carries no rows"
+            )));
+        }
+        if let Some(start) = preserved_row_id_start
+            && start >= TRANSACTION_LOCAL_ROW_ID_FLOOR
+        {
+            return Err(Error::Constraint(format!(
+                "inline_insert on table {table} keeps row id {start}, which lies in the range \
+                 DuckLake reserves for a transaction's uncommitted rows"
             )));
         }
         let tstat = self.live_table_stats(table)?;

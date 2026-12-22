@@ -59,6 +59,28 @@ bool CanRetryStep(const std::string &name) {
 	return IsTableStep(name) || name == "expire_snapshots";
 }
 
+bool HasArgument(const DuckLakeStep &step, const std::string &parameter) {
+	return std::any_of(step.arguments.begin(), step.arguments.end(),
+	                   [&](const std::string &argument) { return argument.rfind(parameter + " =>", 0) == 0; });
+}
+
+std::string RenderDuckLakeCall(const std::string &lake, const DuckLakeStep &step) {
+	std::string sql = "CALL ducklake_" + step.name + "(" + duckdb::KeywordHelper::WriteQuoted(lake, '\'');
+	if (!step.table.empty()) {
+		if (step.name == "flush_inlined_data") {
+			sql += ", table_name => " + duckdb::KeywordHelper::WriteQuoted(step.table, '\'') + ", schema_name => " +
+			       duckdb::KeywordHelper::WriteQuoted(step.schema, '\'');
+		} else {
+			sql += ", " + duckdb::KeywordHelper::WriteQuoted(step.table, '\'') + ", schema => " +
+			       duckdb::KeywordHelper::WriteQuoted(step.schema, '\'');
+		}
+	}
+	for (auto &argument : step.arguments) {
+		sql += ", " + argument;
+	}
+	return sql + ")";
+}
+
 bool IsTransactionConflict(const duckdb::QueryResult &result) {
 	const auto &error = result.GetError();
 	return result.GetErrorType() == duckdb::ExceptionType::TRANSACTION &&
@@ -90,6 +112,15 @@ struct PendingStep {
 	std::vector<std::string> arguments;
 };
 
+// Short spellings of the compaction caps, named for what the cap counts.
+const std::map<std::string, std::string> &OptionAliases() {
+	static const std::map<std::string, std::string> aliases = {
+	    {"merge_max_outputs", "merge_adjacent_files_max_compacted_files"},
+	    {"rewrite_max_outputs", "rewrite_data_files_max_compacted_files"},
+	};
+	return aliases;
+}
+
 std::string KnownStepList() {
 	std::string known;
 	for (auto &spec : StepSpecs()) {
@@ -107,6 +138,7 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 	MaintenanceConfig config;
 	std::map<std::string, std::string> definition_options;
 	std::vector<PendingStep> pending(StepSpecs().size());
+	std::set<std::string> parameters_given;
 	bool compact_store_parameter_given = false;
 	bool compact_store_explicitly_disabled = false;
 
@@ -116,6 +148,13 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 			continue;
 		}
 		auto rest = name.substr(std::string("maintenance_").size());
+		// Expanded before anything reads the name, so an alias and the full
+		// name describe one configuration.
+		auto alias = OptionAliases().find(rest);
+		if (alias != OptionAliases().end()) {
+			rest = alias->second;
+			name = "maintenance_" + rest;
+		}
 		if (rest == "kind") {
 			auto kind = option.second.GetValue<std::string>();
 			if (kind != "routine" && kind != "heavy") {
@@ -231,6 +270,11 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 				    "ducklake_%s takes no parameter named \"%s\"; MAINTENANCE_%s_<parameter> passes "
 				    "DuckLake's own parameters through unchanged",
 				    step, parameter, duckdb::StringUtil::Upper(step));
+			}
+			if (!parameters_given.insert(rest).second) {
+				throw duckdb::BinderException(
+				    "ducklake_%s's parameter \"%s\" was supplied twice; a short alias and the full name are one option",
+				    step, parameter);
 			}
 			if (parameter == "max_compacted_files" && option.second.GetValue<uint64_t>() == 0) {
 				throw duckdb::BinderException("MAINTENANCE_%s_MAX_COMPACTED_FILES must be positive",
@@ -589,9 +633,11 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 	if (schedule.only_if_due) {
 		MoraineError err {};
 		uint32_t reason = 0;
-		if (moraine_maintenance_due(handle_, kind, schedule.definition.c_str(), schedule.after_snapshots,
-		                            schedule.interval_ms, &reason, &covered_snapshot_id, &covered_batch_seq,
-		                            &err) != MORAINE_OK) {
+		// Recording the start before the pass runs is what delays the next
+		// one when this pass fails or the process dies inside it.
+		if (moraine_maintenance_claim(handle_, kind, schedule.definition.c_str(), schedule.after_snapshots,
+		                              schedule.interval_ms, &reason, &covered_snapshot_id, &covered_batch_seq,
+		                              &err) != MORAINE_OK) {
 			ThrowMoraineError(err);
 		}
 		if (reason == 0) {
@@ -806,20 +852,10 @@ MaintenanceStep MaintenanceScheduler::RunDuckLakeStep(duckdb::Connection &connec
 		return MaintenanceStep {step.name, "ran", detail, pending};
 	}
 
-	std::string sql = "CALL ducklake_" + step.name + "(" + duckdb::KeywordHelper::WriteQuoted(lake, '\'');
-	if (!step.table.empty()) {
-		if (step.name == "flush_inlined_data") {
-			sql += ", table_name => " + duckdb::KeywordHelper::WriteQuoted(step.table, '\'') + ", schema_name => " +
-			       duckdb::KeywordHelper::WriteQuoted(step.schema, '\'');
-		} else {
-			sql += ", " + duckdb::KeywordHelper::WriteQuoted(step.table, '\'') + ", schema => " +
-			       duckdb::KeywordHelper::WriteQuoted(step.schema, '\'');
-		}
+	if (step.name == "merge_adjacent_files" && !HasArgument(step, "max_compacted_files")) {
+		return RunBoundedMerge(lake, step);
 	}
-	for (auto &argument : step.arguments) {
-		sql += ", " + argument;
-	}
-	sql += ")";
+	const auto sql = RenderDuckLakeCall(lake, step);
 	if (step.name == "expire_snapshots") {
 		// The core lands the whole selection in capped commits; a failure
 		// leaves the backlog for the next pass.
@@ -828,6 +864,40 @@ MaintenanceStep MaintenanceScheduler::RunDuckLakeStep(duckdb::Connection &connec
 		return outcome;
 	}
 	return RunDuckLakeQuery(step, sql);
+}
+
+MaintenanceStep MaintenanceScheduler::RunBoundedMerge(const std::string &lake, DuckLakeStep step) {
+	// A group becomes durable the moment its call commits, so a halt loses
+	// one call's uploads and the next pass resumes from the last commit.
+	step.arguments.push_back("max_compacted_files => 1");
+	const auto sql = RenderDuckLakeCall(lake, step);
+	uint64_t commits = 0;
+	uint64_t files_processed = 0;
+	uint64_t files_created = 0;
+	auto summary = [&]() {
+		return "merged " + std::to_string(files_processed) + " files into " + std::to_string(files_created) + " in " +
+		       std::to_string(commits) + " commits";
+	};
+	for (;;) {
+		auto outcome = RunDuckLakeQuery(step, sql);
+		if (outcome.status != "ran") {
+			if (commits > 0) {
+				outcome.detail += "; " + summary() + " before the failure";
+			}
+			return outcome;
+		}
+		if (outcome.files_processed == 0) {
+			break;
+		}
+		commits++;
+		files_processed += outcome.files_processed;
+		files_created += outcome.files_created;
+		Progress(config_.progress, step.name, "merge_committed " + std::to_string(commits));
+		if (Stopping()) {
+			return MaintenanceStep {step.name, "ran", sql + "; stopped; " + summary(), true};
+		}
+	}
+	return MaintenanceStep {step.name, "ran", sql + "; " + summary()};
 }
 
 MaintenanceStep MaintenanceScheduler::RunDuckLakeQuery(const DuckLakeStep &step, const std::string &sql) {
@@ -861,19 +931,6 @@ MaintenanceStep MaintenanceScheduler::RunDuckLakeQuery(const DuckLakeStep &step,
 			return MaintenanceStep {step.name, "failed", "stopped before retry: " + error};
 		}
 	}
-	// A capped compaction that made progress may have left more candidates.
-	bool pending = false;
-	const bool capped = std::any_of(step.arguments.begin(), step.arguments.end(),
-	                                [](const std::string &arg) { return arg.rfind("max_compacted_files =>", 0) == 0; });
-	if (capped) {
-		for (duckdb::idx_t column = 0; column < result->ColumnCount(); column++) {
-			if (result->GetNames()[column] == "files_processed") {
-				for (auto &row : *result) {
-					pending = pending || row.GetValue<uint64_t>(column) > 0;
-				}
-			}
-		}
-	}
 	if (step.name == "expire_snapshots") {
 		uint64_t expired = 0;
 		for (auto &row : *result) {
@@ -882,7 +939,31 @@ MaintenanceStep MaintenanceScheduler::RunDuckLakeQuery(const DuckLakeStep &step,
 		}
 		return MaintenanceStep {step.name, "ran", sql + "; expired " + std::to_string(expired) + " snapshots"};
 	}
-	return MaintenanceStep {step.name, "ran", sql, pending};
+	MaintenanceStep outcome {step.name, "ran", sql};
+	const auto &names = result->GetNames();
+	duckdb::optional_idx processed_column;
+	duckdb::optional_idx created_column;
+	for (duckdb::idx_t column = 0; column < names.size(); column++) {
+		if (names[column] == "files_processed") {
+			processed_column = column;
+		} else if (names[column] == "files_created") {
+			created_column = column;
+		}
+	}
+	// A wrapper that sums an empty result reports NULL counts.
+	auto count = [](const auto &row, duckdb::optional_idx column) -> uint64_t {
+		if (!column.IsValid() || row.IsNull(column.GetIndex())) {
+			return 0;
+		}
+		return row.template GetValue<uint64_t>(column.GetIndex());
+	};
+	for (auto &row : *result) {
+		outcome.files_processed += count(row, processed_column);
+		outcome.files_created += count(row, created_column);
+	}
+	// A capped compaction that made progress may have left more candidates.
+	outcome.work_pending = HasArgument(step, "max_compacted_files") && outcome.files_processed > 0;
+	return outcome;
 }
 
 MaintenanceStep MaintenanceScheduler::RunSweep() {

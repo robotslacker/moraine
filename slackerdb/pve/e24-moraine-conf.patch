@@ -1,0 +1,11 @@
+--- a/tools/cluster-poc/e24/e24.sh	2026-12-21 19:49:08
++++ b/tools/cluster-poc/e24/e24.sh	2026-12-21 19:49:13
+@@ -268,7 +268,7 @@
+ $( [ -n "${LEASE_TTL_MS:-}" ] && echo "cluster.lease_ttl_ms=$LEASE_TTL_MS")
+ $( [ -n "${LEASE_RENEW_INTERVAL_MS:-}" ] && echo "cluster.lease_renew_interval_ms=$LEASE_RENEW_INTERVAL_MS")
+ $( [ -n "${LEASE_DEMOTE_AFTER_MS:-}" ] && echo "cluster.lease_demote_after_ms=$LEASE_DEMOTE_AFTER_MS")
+-lake.moraine.maintenance=false
++$( if [ -n "${MORAINE_CONF:-}" ]; then printf '%s\n' "$MORAINE_CONF"; else echo lake.moraine.maintenance=false; fi )
+ EOF"
+ }
+ 

@@ -150,7 +150,7 @@ reaches both DuckLake's SQL and the core.
 |---|---|---|---|
 | 1 | `expire_snapshots` | `MAINTENANCE_EXPIRE_SNAPSHOTS[_OLDER_THAN\|_VERSIONS]` | `CALL ducklake_expire_snapshots('lake', ...)`, batched |
 | 2 | `flush_inlined_data` | `MAINTENANCE_FLUSH_INLINED_DATA` | `CALL ducklake_flush_inlined_data('lake', ...)`, one call per table |
-| 3 | `merge_adjacent_files` | `MAINTENANCE_MERGE_ADJACENT_FILES[_MAX_COMPACTED_FILES]` | `CALL ducklake_merge_adjacent_files('lake', ...)` |
+| 3 | `merge_adjacent_files` | `MAINTENANCE_MERGE_ADJACENT_FILES[_MAX_COMPACTED_FILES]` | `CALL ducklake_merge_adjacent_files('lake', ..., max_compacted_files => 1)` repeated until a call merges nothing; with a cap of the attach's own, one call |
 | 4 | `rewrite_data_files` | `MAINTENANCE_REWRITE_DATA_FILES[_DELETE_THRESHOLD\|_MAX_COMPACTED_FILES]` | `CALL ducklake_rewrite_data_files('lake', ...)` |
 | 5 | `cleanup_old_files` | `MAINTENANCE_CLEANUP_OLD_FILES[_OLDER_THAN\|_CLEANUP_ALL]` | `CALL ducklake_cleanup_old_files('lake', ...)` |
 | 6 | `delete_orphaned_files` | `MAINTENANCE_DELETE_ORPHANED_FILES[_OLDER_THAN\|_CLEANUP_ALL]` | `CALL ducklake_delete_orphaned_files('lake', ...)` |
@@ -200,10 +200,12 @@ the parameter. Supplying a parameter enables its step.
 | `MAINTENANCE_COMPACT_STORE_TIMEOUT` | 0, submit and return | How long a pass waits for each merge |
 | `MAINTENANCE_EXPIRE_SNAPSHOTS` | off | `OLDER_THAN`, `VERSIONS` |
 | `MAINTENANCE_FLUSH_INLINED_DATA` | off | no parameters |
-| `MAINTENANCE_MERGE_ADJACENT_FILES` | off | `MAX_COMPACTED_FILES` |
+| `MAINTENANCE_MERGE_ADJACENT_FILES` | off | `MAX_COMPACTED_FILES`: one call per pass with that cap, in place of the bounded loop |
 | `MAINTENANCE_REWRITE_DATA_FILES` | off | `DELETE_THRESHOLD`, `MAX_COMPACTED_FILES` |
 | `MAINTENANCE_CLEANUP_OLD_FILES` | off | `OLDER_THAN`, `CLEANUP_ALL` |
 | `MAINTENANCE_DELETE_ORPHANED_FILES` | off | `OLDER_THAN`, `CLEANUP_ALL` |
+| `MAINTENANCE_MERGE_MAX_OUTPUTS` | alias | `MAINTENANCE_MERGE_ADJACENT_FILES_MAX_COMPACTED_FILES` |
+| `MAINTENANCE_REWRITE_MAX_OUTPUTS` | alias | `MAINTENANCE_REWRITE_DATA_FILES_MAX_COMPACTED_FILES` |
 
 An `older_than` given as an `INTERVAL` renders as `now()::TIMESTAMP -
 <interval>`, which DuckLake evaluates on every pass. Attach options are
@@ -211,10 +213,16 @@ evaluated once, so a timestamp written as `now()` would freeze at attach. A
 timestamp literal passes through verbatim. DuckLake refuses a list-valued
 `META_` option, so `versions` is spelled as a string such as `'[1,2]'`.
 
+The two aliases name what `max_compacted_files` counts, output groups
+rather than input files. An alias expands to its long name before the
+option is read, so the definition string records the long name and either
+spelling is one configuration.
+
 Validation happens at bind. An unknown option, an unknown parameter for a
-known step, an unknown subspace name, a non-positive interval, batch size,
-timeout, or `max_compacted_files`, and a step set `false` while one of its
-parameters is supplied each raise a `BinderException`. The subspace name is
+known step, a parameter supplied twice (by alias and by its long name), an
+unknown subspace name, a non-positive interval, batch size, timeout, or
+`max_compacted_files`, and a step set `false` while one of its parameters
+is supplied each raise a `BinderException`. The subspace name is
 checked against the core's vocabulary through `moraine_subspace_is_known`.
 
 ## Scheduler invariants
@@ -251,6 +259,20 @@ checked against the core's vocabulary through `moraine_subspace_is_known`.
   attempts, waiting 100 ms then 200 ms. Cleanup and orphan deletion have
   external effects and are never retried. An unknown commit outcome is never
   retried.
+- **Bounded merge.** Without a cap of its own, the merge step calls
+  `ducklake_merge_adjacent_files` with `max_compacted_files => 1` and
+  repeats the call, each on a fresh connection and so its own commit,
+  until a call merges nothing. A call merges at most one group per table; with
+  `MAINTENANCE_TABLE_BATCHES`, one group. A halt or failure loses one
+  call's uploads and committed groups are never redone; the step reports
+  the files and commits. A stop raised mid-loop ends it after the current
+  call with `work_pending`. The bundled DuckLake carries
+  `patches/ducklake/0019-fix-merge-cap-counts-rewriting-groups.patch`,
+  under which only a group that rewrites files counts against the cap;
+  stock DuckLake counts a lone file too, so a cap of one could return
+  having merged nothing while merges remained. An attach that sets
+  `MAX_COMPACTED_FILES` keeps one call per pass with its cap, and that
+  call leaves `work_pending` when it processed files.
 - **Expiry in one call.** The step calls `ducklake_expire_snapshots` once
   with its age filter and reports how many snapshots the call expired. The
   core plans the selection once and lands it in commits of at most
@@ -310,12 +332,23 @@ pub struct MaintenanceReport {
 pub struct MaintenanceStatusPass {
     pub started_at: Timestamp,
     pub trigger: String,
-    pub steps: Vec<MaintenanceStatusStep>, // step, status, detail
+    pub steps: Vec<MaintenanceStatusStep>,
     pub head_snapshot_id: u64,
     pub head_batch_seq: u64,
     pub work_pending: bool,
     pub coverage: Option<MaintenanceCoverage>,
 }
+
+pub struct MaintenanceStatusStep {
+    pub step: String,
+    pub status: MaintenanceStepStatus,
+    pub detail: String,
+}
+
+// Stored and shown as `ran`, `skipped`, `failed`. The shim passes the name
+// over the C ABI; the core refuses any other name there, and a stored name
+// it does not know is corruption.
+pub enum MaintenanceStepStatus { Ran, Skipped, Failed }
 
 pub enum CompactionTarget { WholeStore, Subspace(SubspaceName) }
 

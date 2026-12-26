@@ -1,0 +1,15 @@
+diff --git a/src/rest/ducklake_rest_server.cpp b/src/rest/ducklake_rest_server.cpp
+--- a/src/rest/ducklake_rest_server.cpp
++++ b/src/rest/ducklake_rest_server.cpp
+@@ -252,6 +252,11 @@
+ idx_t DuckLakeRESTServer::Start(const string &host, idx_t port) {
+ 	server = make_uniq<duckdb_httplib::Server>();
+ 	server->set_tcp_nodelay(true);
++	// httplib holds a thread for each connection, also while it is idle; with its default maximum of 32 threads on up to
++	// 9 CPUs, requests waited 5 seconds until another connection was closed. Threads that are not needed end by themselves
++	server->new_task_queue = []() {
++		return make_uniq<duckdb_httplib::ThreadPool>(CPPHTTPLIB_THREAD_POOL_COUNT, 1024).release();
++	};
+ 	for (auto &route : DuckLakeRESTAPI::GetRoutes()) {
+ 		for (bool with_prefix : {false, true}) {
+ 			if (with_prefix && route.no_prefix) {

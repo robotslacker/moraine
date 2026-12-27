@@ -78,14 +78,17 @@ revision. The build and wire-contract tests validate the resulting pair.
    exists, which is what lets moraine's scheduled merge commit one group at
    a time until a call finds none.
 
-9. `0020-fix-idle-rest-connections-hold-all-threads.patch` lets the server of
-   `ducklake_rest_serve` use up to 1024 threads. Its HTTP library keeps a
-   thread for each open connection, idle or not, so with the default maximum
-   (32 threads on up to 9 CPUs) requests waited 5 seconds once clients held
-   more connections than that. Upstream: duckdb/ducklake#2026, fixed by #2111,
-   which parks idle connections instead; the HTTP library in DuckDB 2.0.1 has
-   no parking yet, so this is what #2111 does on Windows. Drop the patch with
-   a DuckLake pin that has #2111.
+9. `0020-fix-idle-rest-connections-hold-all-threads.patch` gives the server of
+   `ducklake_rest_serve` its own thread pool, of up to 1024 threads. Its HTTP
+   library keeps a thread for each open connection, idle or not. The pool of
+   the library has two limits that made requests wait 5 seconds, until another
+   connection was closed: at most 32 threads on up to 9 CPUs, and a new thread
+   only while none is idle, so that of several connections arriving at once
+   more could be queued than threads were idle. The pool of the patch adds a
+   thread whenever more connections wait than threads are idle. Upstream:
+   duckdb/ducklake#2026, fixed by #2111, which parks idle connections instead;
+   the HTTP library in DuckDB 2.0.1 has no parking yet. Drop the patch with a
+   DuckLake pin that has #2111.
 
 The series is applied in one `git apply` invocation rather than one per file.
 

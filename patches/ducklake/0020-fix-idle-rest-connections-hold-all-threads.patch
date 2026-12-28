@@ -14,7 +14,7 @@ diff --git a/src/rest/ducklake_rest_server.cpp b/src/rest/ducklake_rest_server.c
  namespace duckdb {
  
  //===--------------------------------------------------------------------===//
-@@ -249,9 +255,108 @@ int32_t DuckLakeRESTServer::HandleRequest(const RESTRoute &route, optional_ptr<c
+@@ -249,9 +255,109 @@ int32_t DuckLakeRESTServer::HandleRequest(const RESTRoute &route, optional_ptr<c
  	}
  }
  
@@ -80,7 +80,8 @@ diff --git a/src/rest/ducklake_rest_server.cpp b/src/rest/ducklake_rest_server.c
 +		unique_lock<mutex> guard(lock);
 +		while (true) {
 +			idle++;
-+			available.wait_for(guard, std::chrono::seconds(IDLE_SECONDS), [this]() { return !jobs.empty() || stopped; });
++			available.wait_for(guard, std::chrono::seconds(IDLE_SECONDS),
++			                   [this]() { return !jobs.empty() || stopped; });
 +			idle--;
 +			if (jobs.empty()) {
 +				break;

@@ -24,12 +24,12 @@ jobs:
       AWS_REGION: us-east-1
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1
         with:
           cache-generation: v2-quickstart
 
       - name: Assume the template publisher role
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-region: ${{ env.AWS_REGION }}
           role-to-assume: ${{ vars.MORAINE_QUICKSTART_ROLE_ARN }}
